@@ -14,6 +14,7 @@ import {
   writeNewsRenderProgress,
 } from "@/lib/server/news-clips/render-progress"
 import {
+  createReportPlaceholderSource,
   createRemoteSource,
   createUploadedSource,
   downloadApprovedSource,
@@ -100,6 +101,9 @@ export async function POST(request: Request) {
       string,
       unknown
     > | null
+    if (body?.preset === "report-script") {
+      return NextResponse.json(await createReportPlaceholderSource())
+    }
     if (!body || typeof body.url !== "string") {
       return NextResponse.json(
         { message: "영상 URL을 입력해 주세요." },
@@ -139,6 +143,15 @@ export async function POST(request: Request) {
     return NextResponse.json(downloaded)
   } catch (error) {
     const code = error instanceof Error ? error.message : ""
+    if (
+      code === "report-placeholder-missing" ||
+      code === "report-placeholder-conversion-failed"
+    ) {
+      return NextResponse.json(
+        { message: "대본용 기본 화면을 준비하지 못했습니다." },
+        { status: 500 }
+      )
+    }
     if (
       code === "video-unavailable" ||
       code === "video-download-failed" ||

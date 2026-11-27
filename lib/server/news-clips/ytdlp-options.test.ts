@@ -21,6 +21,8 @@ test("YouTube 영상은 호환 클라이언트와 720p H.264 우선 포맷으로
     YOUTUBE_EXTRACTOR_ARGS
   )
   assert.equal(args[args.indexOf("-f") + 1], YOUTUBE_VIDEO_FORMAT)
+  assert.equal(args.includes("--write-auto-subs"), true)
+  assert.equal(args[args.indexOf("--sub-langs") + 1], "ko.*,ko,en.*,en")
   assert.equal(args.includes("--js-runtimes"), false)
   assert.equal(args.at(-1), "https://www.youtube.com/watch?v=MmQeGynBohk")
 })

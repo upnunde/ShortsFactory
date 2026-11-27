@@ -7,10 +7,10 @@ import {
   retimeSubtitlesForFinalPlayback,
 } from "./final-playback.ts"
 
-test("최종 배속은 허용된 1.1~1.5배만 사용한다", () => {
+test("최종 배속은 허용된 1.0~1.5배만 사용한다", () => {
+  assert.equal(normalizeFinalPlaybackRate(1), 1)
   assert.equal(normalizeFinalPlaybackRate(1.3), 1.3)
-  assert.equal(normalizeFinalPlaybackRate(1), 1.1)
-  assert.equal(normalizeFinalPlaybackRate(2), 1.1)
+  assert.equal(normalizeFinalPlaybackRate(2), 1)
 })
 
 test("최종 배속에 맞춰 길이와 외부 자막 타임코드를 함께 줄인다", () => {

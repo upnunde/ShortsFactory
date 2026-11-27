@@ -1,6 +1,7 @@
 import { collapseBuildup2HighlightCuts } from "./buildup.ts"
 import { angleHasLockedRange } from "./angles.ts"
 import { applyBuildupBodyCuts } from "./body-cuts.ts"
+import { normalizeSourcePlaybackRate } from "./playback.ts"
 import {
   activeReportScenes,
   newsOptionalPartEnabled,
@@ -291,11 +292,20 @@ export function prepareRenderProject(
           .filter(Boolean)
           .join("\n")
       : normalizedBody || normalizedReportScript
+  const sourcePlaybackRate =
+    project.productionMode === "buildup2"
+      ? normalizeSourcePlaybackRate(project.sourcePlaybackRate)
+      : undefined
   const normalizedGeneratedSubtitles = normalizeSubtitleCues(
     reportSubtitles(
       enabledScenes,
       undefined,
-      reportCaptionPhrases(subtitleBody),
+      // 보도형은 장면 narration 자체가 확정 대본이다. 전체 대본의 줄을
+      // 다시 장면에 나누면 여러 서두 문장이 첫 장면에 몰리거나 본문 문장이
+      // 서두 장면으로 넘어간다.
+      project.productionMode === "report"
+        ? undefined
+        : reportCaptionPhrases(subtitleBody),
       transcript,
       {
         maxCaptionCharacters: automaticSubtitleCueCharacterLimit(
@@ -304,6 +314,7 @@ export function prepareRenderProject(
         preferredCaptionCharacters: subtitleLineCharacterLimit(
           settings.bodySubtitleText
         ),
+        ...(sourcePlaybackRate != null ? { sourcePlaybackRate } : {}),
       }
     ),
     settings.bodySubtitleText
@@ -352,7 +363,8 @@ export function prepareRenderProject(
           : normalizeSubtitleCues(project.subtitles, settings.bodySubtitleText)
   const outputBodyDuration = estimateReportScenesDuration(
     enabledScenes,
-    settings.titleVoiceRate
+    settings.titleVoiceRate,
+    sourcePlaybackRate
   )
 
   return {

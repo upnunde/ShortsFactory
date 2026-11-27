@@ -11,6 +11,7 @@ export async function concatNewsClips(
   parts: string[],
   output: string,
   _listPath: string,
+  preset: string,
   run: (bin: string, args: string[]) => Promise<void>
 ) {
   if (parts.length === 0) {
@@ -21,9 +22,7 @@ export async function concatNewsClips(
     `[${index}:v]settb=AVTB,setpts=PTS-STARTPTS,fps=30,format=${NEWS_RENDER_PIXEL_FORMAT}[v${index}]`,
     `[${index}:a]aresample=${NEWS_RENDER_AUDIO_RATE}:async=1:first_pts=0,asetpts=PTS-STARTPTS[a${index}]`,
   ])
-  const streams = parts
-    .map((_, index) => `[v${index}][a${index}]`)
-    .join("")
+  const streams = parts.map((_, index) => `[v${index}][a${index}]`).join("")
   await run(ffmpegBin(), [
     "-y",
     ...inputs,
@@ -37,6 +36,8 @@ export async function concatNewsClips(
     "30",
     "-c:v",
     NEWS_RENDER_VIDEO_CODEC,
+    "-preset",
+    preset,
     "-pix_fmt",
     NEWS_RENDER_PIXEL_FORMAT,
     "-c:a",

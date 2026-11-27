@@ -10,6 +10,10 @@ import {
   LICENSED_WEB_IMAGE_MAX_BYTES,
   validateLicensedWebImageDownload,
 } from "@/lib/server/news-clips/licensed-web-image"
+import {
+  REPORT_PLACEHOLDER_SOURCE_ID,
+  reportPlaceholderSourceRecord,
+} from "@/lib/server/news-clips/report-placeholder-source"
 import { findReusableDownloadedSource } from "@/lib/server/news-clips/source-cache"
 import type { WikimediaCommonsImage } from "@/lib/server/news-clips/wikimedia-commons"
 import {
@@ -35,6 +39,55 @@ const imageMimeByExtension = new Map([
 const subtitleExtensions = new Set([".srt", ".vtt", ".txt"])
 const timedTranscriptExtensions = [".srt", ".vtt"] as const
 const IMAGE_SOURCE_DURATION_SECONDS = 12
+
+let reportPlaceholderSourceTask: Promise<NewsSource> | null = null
+
+/**
+ * 보도형 직접 대본 진입에서 쓸 기본 화면을 한 번만 영상 source로 준비한다.
+ * 이후 본문에는 공개 자료가 자동 배치되고, 이 source는 서두·마무리와
+ * 공개 자료를 찾지 못한 장면의 안전한 대체 화면으로 남는다.
+ */
+export async function createReportPlaceholderSource(): Promise<NewsSource> {
+  if (reportPlaceholderSourceTask) return reportPlaceholderSourceTask
+  reportPlaceholderSourceTask = ensureReportPlaceholderSource()
+  try {
+    return await reportPlaceholderSourceTask
+  } finally {
+    reportPlaceholderSourceTask = null
+  }
+}
+
+async function ensureReportPlaceholderSource() {
+  const existing = await readSource(REPORT_PLACEHOLDER_SOURCE_ID)
+  if (
+    existing?.approved &&
+    !existing.requiresUpload &&
+    existing.localFile &&
+    existsSync(existing.localFile)
+  ) {
+    return existing
+  }
+
+  const imageFile = path.join(
+    process.cwd(),
+    "public",
+    "news-clips",
+    "news-preview-placeholder.png"
+  )
+  if (!existsSync(imageFile)) throw new Error("report-placeholder-missing")
+
+  const folder = path.join(root, REPORT_PLACEHOLDER_SOURCE_ID)
+  const localFile = path.join(folder, "source.mp4")
+  await mkdir(folder, { recursive: true })
+  try {
+    await renderImageSourceVideo(imageFile, localFile, "cover")
+  } catch {
+    throw new Error("report-placeholder-conversion-failed")
+  }
+  const source = reportPlaceholderSourceRecord(localFile)
+  await writeSource(source)
+  return source
+}
 
 /** 공개 라이선스 이미지를 기존 영상 UI·FFmpeg가 읽는 12초 무음 MP4로 만든다. */
 export async function createLicensedWebImageSource(
@@ -72,7 +125,10 @@ export async function createLicensedWebImageSource(
   const localFile = path.join(folder, "source.mp4")
   await writeFile(imageFile, bytes)
   try {
-    await renderImageSourceVideo(imageFile, localFile, "cover")
+    // 편집 전에 이미지를 16:9로 영구 크롭하지 않는다.
+    // 원본 비율로 보관해야 편집기의 공통 fit/zoom/position을
+    // 브라우저와 FFmpeg가 같은 원본 픽셀에 적용할 수 있다.
+    await renderImageSourceVideo(imageFile, localFile, "contain")
   } catch {
     throw new Error("web-image-conversion-failed")
   }
@@ -265,10 +321,21 @@ export async function downloadApprovedSource(
     )
   } catch (error) {
     await copyDownloadedSubtitle(folder)
-    throw error
+    // 결합 요청에서 자막만 차단되어도 영상 파일은 이미 완성됐을 수 있다.
+    // 유효한 영상이 남아 있으면 별도 자막 보완 단계로 계속 진행한다.
+    const completedVideo = (await readdir(folder).catch(() => [])).some(
+      (file) =>
+        file.startsWith("source.") &&
+        videoExtensions.has(path.extname(file).toLowerCase())
+    )
+    if (!completedVideo) throw error
   }
-  await downloadSubtitles(folder, source.originalUrl)
-  await copyDownloadedSubtitle(folder)
+  // 첫 yt-dlp 호출에서 영상·메타데이터·자막을 함께 받는다. 플랫폼이
+  // 결합 요청에서 자막을 주지 않은 경우에만 별도 자막 조회로 보완한다.
+  if (!(await copyDownloadedSubtitle(folder))) {
+    await downloadSubtitles(folder, source.originalUrl)
+    await copyDownloadedSubtitle(folder)
+  }
   const files = await readdir(folder)
   const downloaded = files.find(
     (file) =>
@@ -341,13 +408,16 @@ function metadataDate(timestamp: unknown, uploadDate: unknown) {
 }
 
 async function downloadSubtitles(folder: string, url: string) {
-  for (const languages of ["ko.*,ko", "en.*,en"]) {
-    try {
-      await runYtDlp(youtubeSubtitleDownloadArgs({ folder, url, languages }))
-    } catch {
-      // A subtitle rate limit must not discard an already downloaded video.
-    }
-    if (await copyDownloadedSubtitle(folder)) return
+  try {
+    await runYtDlp(
+      youtubeSubtitleDownloadArgs({
+        folder,
+        url,
+        languages: "ko.*,ko,en.*,en",
+      })
+    )
+  } catch {
+    // A subtitle rate limit must not discard an already downloaded video.
   }
 }
 
@@ -516,6 +586,27 @@ export async function writeAnalysisCache(id: string, value: unknown) {
   await mkdir(folder, { recursive: true })
   await writeFile(
     path.join(folder, "analysis.json"),
+    `${JSON.stringify(value, null, 2)}\n`
+  )
+}
+
+export async function readAnglesCache(id: string) {
+  if (!/^[0-9a-f-]{36}$/i.test(id)) return null
+  try {
+    return JSON.parse(
+      await readFile(path.join(root, id, "angles.json"), "utf8")
+    ) as unknown
+  } catch {
+    return null
+  }
+}
+
+export async function writeAnglesCache(id: string, value: unknown) {
+  if (!/^[0-9a-f-]{36}$/i.test(id)) return
+  const folder = path.join(root, id)
+  await mkdir(folder, { recursive: true })
+  await writeFile(
+    path.join(folder, "angles.json"),
     `${JSON.stringify(value, null, 2)}\n`
   )
 }

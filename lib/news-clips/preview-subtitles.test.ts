@@ -5,6 +5,8 @@ import {
   localizeLockedSubtitleCues,
   preservePreviewSubtitleEdits,
 } from "./preview-subtitles.ts"
+import { prepareRenderProject } from "./prepare-render-project.ts"
+import { defaultNewsClipSettings, freshNewsClipProject } from "./types.ts"
 import type { SubtitleCue } from "./types.ts"
 
 const edited: SubtitleCue = {
@@ -172,6 +174,88 @@ test("보도형은 잠긴 문구를 유지한 렌더의 TTS 실측 시간을 받
   })
 
   assert.deepEqual(result, rendered)
+})
+
+test("보도형 서두의 저장한 1·2줄은 prepare와 미리보기 병합 뒤에도 유지한다", () => {
+  const sourceId = "11111111-1111-4111-8111-111111111111"
+  const manualLead: SubtitleCue = {
+    id: "report-caption-1-1",
+    sceneId: "report-lead-1",
+    start: 0,
+    end: 3,
+    text: "사용자가 고친 첫 줄\n사용자가 고친 둘째 줄",
+    originalText: "자동으로 만든 서두 자막",
+    emphasis: ["고친"],
+    originalEmphasis: [],
+    emphasisColor: "yellow",
+    edited: true,
+  }
+  const project = {
+    ...freshNewsClipProject("news-channel-test"),
+    productionMode: "report" as const,
+    source: {
+      id: sourceId,
+      kind: "web" as const,
+      mediaType: "image" as const,
+      title: "기본 화면",
+      channel: "",
+      publishedAt: "",
+      durationSeconds: 12,
+      viewCount: 0,
+      commentCount: 0,
+      originalUrl: "",
+      summary: "",
+      localFile: "/tmp/report-source.mp4",
+      approved: true,
+      requiresUpload: false,
+      searchMetrics: null,
+    },
+    title: "첫 번째 제목\n두 번째 제목",
+    reportScript: "서두에서 핵심 내용을 자연스럽게 설명할게.",
+    reportScenes: [
+      {
+        id: "report-lead-1",
+        narration: "서두에서 핵심 내용을 자연스럽게 설명할게.",
+        part: "lead" as const,
+        audioMode: "tts" as const,
+        visualMode: "source" as const,
+        visual: "source" as const,
+        sourceId,
+        sourceStart: 0,
+        sourceEnd: 3,
+      },
+    ],
+    subtitles: [manualLead],
+  }
+
+  const prepared = prepareRenderProject(project, defaultNewsClipSettings)
+  assert.equal(prepared.reason, "")
+  assert.equal(prepared.project.subtitles[0]?.text, manualLead.text)
+  assert.equal(prepared.project.subtitles[0]?.edited, true)
+
+  const rendered = [
+    {
+      ...manualLead,
+      start: 0.2,
+      end: 3.2,
+      text: "렌더가 다시 만든 자동 서두",
+      originalText: undefined,
+      originalEmphasis: undefined,
+      emphasis: [],
+      edited: false,
+    },
+  ]
+  const preserved = preservePreviewSubtitleEdits(
+    prepared.project.subtitles,
+    rendered,
+    false
+  )
+
+  assert.equal(preserved[0]?.text, manualLead.text)
+  assert.deepEqual(preserved[0]?.emphasis, manualLead.emphasis)
+  assert.equal(preserved[0]?.edited, true)
+  assert.equal(preserved[0]?.start, 0.2)
+  assert.equal(preserved[0]?.end, 3.2)
 })
 
 test("부분 렌더가 자막을 돌려주지 않아도 현재 수정본을 비우지 않는다", () => {

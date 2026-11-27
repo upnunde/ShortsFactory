@@ -7,6 +7,7 @@ import {
   readFile,
   rename,
   rm,
+  stat,
   writeFile,
 } from "node:fs/promises"
 import path from "node:path"
@@ -29,13 +30,18 @@ import {
 } from "@/lib/news-clips/final-playback"
 import {
   NEWS_SOURCE_PLAYBACK_RATE,
+  normalizeSourcePlaybackRate,
+  scaleQuoteTimelineSeconds,
   sourceFootageSecondsForOutput,
   sourceVideoSetpts,
 } from "@/lib/news-clips/playback"
 import {
+  NEWS_MEDIA_CANVAS_COLOR,
+  NEWS_MEDIA_CANVAS_FFMPEG_COLOR,
   buildMediaMotionFilter,
-  buildScaleCropFilter,
+  newsMediaOverlayPositionExpression,
   normalizeNewsMediaMotion,
+  normalizeNewsMediaPlacement,
 } from "@/lib/news-clips/video-fit"
 import { tightenQuoteSegment } from "@/lib/server/news-clips/quote-tighten"
 import { detectAudioSilence } from "@/lib/server/news-clips/vad"
@@ -430,6 +436,10 @@ async function renderNewsClipExclusive(
     forceAll || (force && previewPart === part)
   const finalPlaybackRate =
     mode === "final" ? normalizeFinalPlaybackRate(options.finalPlaybackRate) : 1
+  const sourcePlaybackRate =
+    project.productionMode === "buildup2"
+      ? normalizeSourcePlaybackRate(project.sourcePlaybackRate)
+      : NEWS_SOURCE_PLAYBACK_RATE
   if (
     mode === "final" &&
     project.previewRevision !== project.editorialRevision
@@ -462,7 +472,7 @@ async function renderNewsClipExclusive(
   if (!source) throw new Error("source-upload-required")
   // 이미 분석·각도 단계에서 잡은 무음 구간이 있으면 긴 ffmpeg 전수 검사를 다시
   // 돌리지 않는다. 긴 원본에서 진행률이 2%에 멈춘 것처럼 보이는 주원인이다.
-  if (project.detectedSilences.length) {
+  if (project.productionMode === "report" || project.detectedSilences.length) {
     await progress(8, "원본 확인 완료")
   } else {
     await progress(4, "원본 무음 구간 확인 중")
@@ -565,16 +575,6 @@ async function renderNewsClipExclusive(
   const cachePath = path.join(folder, `${prefix}render-cache.json`)
 
   let titleCardDurationSeconds = 0
-  if (introEnabled) {
-    await synthesizeSpeech(project.title, settings, titleAudioRaw, ttsProvider)
-    const titleRawDurationSeconds = await mediaDuration(titleAudioRaw)
-    await normalizePartAudio(titleAudioRaw, titleAudio, titleRawDurationSeconds)
-    const titleSpeechDurationSeconds = await mediaDuration(titleAudio)
-    titleCardDurationSeconds = roundDuration(
-      titleSpeechDurationSeconds + NEWS_INTRO_GAP_SECONDS
-    )
-  }
-  await progress(20, "인트로 음성 완료")
 
   const {
     hook: hookScenesPlanned,
@@ -600,18 +600,100 @@ async function renderNewsClipExclusive(
       ttsProvider,
       sourceTranscripts,
       part,
-      project.productionMode === "report"
+      project.productionMode === "report",
+      sourcePlaybackRate
     )
   }
 
-  const hookReport = await synthesizePart(hookScenesPlanned, "hook")
-  await progress(28, "핵심 훅 음성 완료")
-  const leadReport = await synthesizePart(leadScenesPlanned, "lead")
-  await progress(35, "도입부 음성 완료")
-  const bodyReport = await synthesizePart(bodyScenesPlanned, "body")
-  await progress(45, "본문 음성 완료")
-  const outroReport = await synthesizePart(outroScenesPlanned, "outro")
-  await progress(52, "마무리 음성 완료")
+  type SynthesizedPart = Awaited<ReturnType<typeof synthesizeReport>>
+  const reports: Record<
+    "hook" | "lead" | "body" | "outro",
+    SynthesizedPart | null
+  > = {
+    hook: null,
+    lead: null,
+    body: null,
+    outro: null,
+  }
+  const speechJobs: Array<{ label: string; run: () => Promise<void> }> = []
+  if (introEnabled) {
+    speechJobs.push({
+      label: "인트로 음성",
+      run: async () => {
+        await synthesizeSpeech(
+          project.title,
+          settings,
+          titleAudioRaw,
+          ttsProvider
+        )
+        const titleRawDurationSeconds = await mediaDuration(titleAudioRaw)
+        await normalizePartAudio(
+          titleAudioRaw,
+          titleAudio,
+          titleRawDurationSeconds
+        )
+        const titleSpeechDurationSeconds = await mediaDuration(titleAudio)
+        titleCardDurationSeconds = roundDuration(
+          titleSpeechDurationSeconds + NEWS_INTRO_GAP_SECONDS
+        )
+      },
+    })
+  }
+  if (hookScenesPlanned.length) {
+    speechJobs.push({
+      label: "핵심 훅 음성",
+      run: async () => {
+        reports.hook = await synthesizePart(hookScenesPlanned, "hook")
+      },
+    })
+  }
+  if (leadScenesPlanned.length) {
+    speechJobs.push({
+      label: "도입부 음성",
+      run: async () => {
+        reports.lead = await synthesizePart(leadScenesPlanned, "lead")
+      },
+    })
+  }
+  if (bodyScenesPlanned.length) {
+    speechJobs.push({
+      label: "본문 음성",
+      run: async () => {
+        reports.body = await synthesizePart(bodyScenesPlanned, "body")
+      },
+    })
+  }
+  if (outroScenesPlanned.length) {
+    speechJobs.push({
+      label: "마무리 음성",
+      run: async () => {
+        reports.outro = await synthesizePart(outroScenesPlanned, "outro")
+      },
+    })
+  }
+  let completedSpeechJobs = 0
+  let speechProgress = Promise.resolve()
+  await runWithConcurrency(
+    speechJobs,
+    ttsProvider.id === "typecast" ? 2 : 1,
+    async (job) => {
+      await job.run()
+      completedSpeechJobs += 1
+      const percent =
+        10 + Math.round((42 * completedSpeechJobs) / speechJobs.length)
+      speechProgress = speechProgress.then(() =>
+        progress(percent, `${job.label} 완료`)
+      )
+      await speechProgress
+    }
+  )
+  if (!speechJobs.length) await progress(52, "음성 준비 완료")
+  const {
+    hook: hookReport,
+    lead: leadReport,
+    body: bodyReport,
+    outro: outroReport,
+  } = reports
   if (!hookReport && !leadReport && !bodyReport) {
     throw new Error("report-scenes-required")
   }
@@ -666,9 +748,27 @@ async function renderNewsClipExclusive(
       options.part === "hook" ||
       options.part === "lead" ||
       (project.productionMode === "report" && options.part === "body")
-    // 서두는 잠긴 자동 칸·글자 수 재분할보다 TTS 단어 정렬을 정본으로 쓴다.
-    // 사용자가 직접 고친 칸만 그 위에 얹는다.
+    // 서두: 승인해 잠근 배치만 칸 수까지 보존한다. 자동 생성 칸은 실제 TTS
+    // 단어 정렬로 자연스럽게 다시 나누고, 수동 수정·합치기는 아래 merge에서 얹는다.
     if (options.part === "lead") {
+      if (
+        project.subtitleTimingsLocked &&
+        lockedEdited.length &&
+        !transcriptWasRefreshed
+      ) {
+        const displayCues = preferSingleLine
+          ? lockedEdited.flatMap((cue) =>
+              cue.edited
+                ? [cue]
+                : layoutTimedSubtitleCues([cue], settings.bodySubtitleText, {
+                    maxLines: 1,
+                  })
+            )
+          : lockedEdited
+        return snapSubtitleCueTimes(
+          retimeLockedSubtitleCuesToSpeech(displayCues, options.report.scenes)
+        )
+      }
       const lineCharacters = subtitleLineCharacterLimit(
         settings.bodySubtitleText
       )
@@ -711,8 +811,8 @@ async function renderNewsClipExclusive(
       options.edited.length &&
       !transcriptWasRefreshed
     ) {
-      // 서두는 위에서 TTS 정렬로 이미 처리했다. 여기선 본문·마무리만
-      // 잠긴 칸을 유지하되, 한 줄 재분할 후에는 단어 시간에 다시 붙인다.
+      // 서두는 위에서 사용자 배치 또는 TTS 정렬로 이미 처리했다.
+      // 여기선 본문·마무리의 잠긴 칸을 유지하고 단어 시간에 다시 붙인다.
       const lockedForRender = preferSingleLine
         ? lockedEdited.flatMap((cue) =>
             cue.edited
@@ -744,7 +844,12 @@ async function renderNewsClipExclusive(
             {
               lockTimings:
                 project.subtitleTimingsLocked && !transcriptWasRefreshed,
-              captionPhrases: reportCaptionPhrases(options.phrases),
+              // 보도형은 문장별 장면 narration이 자막 정본이다. 파트 전체의
+              // 줄 단위 문구를 다시 배분하면 서두와 본문 장면이 뒤섞인다.
+              captionPhrases:
+                project.productionMode === "report"
+                  ? undefined
+                  : reportCaptionPhrases(options.phrases),
               transcript: project.transcript,
               maxCaptionCharacters: preferSingleLine
                 ? lineCharacters
@@ -866,6 +971,7 @@ async function renderNewsClipExclusive(
   const introVideoSignature = digest({
     renderVersion: NEWS_RENDER_VERSION,
     part: "intro",
+    introPositioning: "full-canvas-media-overlay-v6-axis-correct",
     title: effectiveProject.title,
     titleVolume: effectiveProject.titleVolume,
     introStillZoom: effectiveProject.introStillZoom,
@@ -900,10 +1006,11 @@ async function renderNewsClipExclusive(
     return digest({
       renderVersion: NEWS_RENDER_VERSION,
       part,
+      mediaPlacement: "full-canvas-media-overlay-v6-axis-correct",
       sources: [...sourceFiles],
       reportScenes: report.scenes,
       reportAudio: report.signature,
-      sourcePlaybackRate: NEWS_SOURCE_PLAYBACK_RATE,
+      ...(part === "body" ? { sourcePlaybackRate } : {}),
       subtitles,
       title: effectiveProject.title,
       crop: effectiveProject.crop,
@@ -1078,126 +1185,172 @@ async function renderNewsClipExclusive(
   ])
   await progress(60, "자막 준비 완료")
 
-  if (
-    introEnabled &&
-    (forcePart("intro") ||
-      renderCache.introVideoSignature !== introVideoSignature ||
-      !(await exists(introVideo)))
-  ) {
-    await makeTitleVideo(
-      settings,
-      titleStill,
-      titleStillFit,
-      effectiveProject.introStillZoom,
-      effectiveProject.introStillX,
-      effectiveProject.introStillY,
-      effectiveProject.introMotion,
-      effectiveProject.titleVolume,
-      titleAss,
-      titleAudio,
-      introVideo,
-      dimensions,
-      titleCardDurationSeconds
-    )
+  const videoJobs: Array<{ label: string; run: () => Promise<void> }> = []
+  if (introEnabled) {
+    videoJobs.push({
+      label: "인트로 영상",
+      run: async () => {
+        if (
+          !forcePart("intro") &&
+          renderCache.introVideoSignature === introVideoSignature &&
+          (await exists(introVideo))
+        ) {
+          return
+        }
+        await makeTitleVideo(
+          settings,
+          titleStill,
+          titleStillFit,
+          effectiveProject.introStillZoom,
+          effectiveProject.introStillX,
+          effectiveProject.introStillY,
+          effectiveProject.introMotion,
+          effectiveProject.titleVolume,
+          titleAss,
+          titleAudio,
+          introVideo,
+          dimensions,
+          titleCardDurationSeconds
+        )
+      },
+    })
   }
-  await saveRenderStage({ introVideoSignature })
-  await progress(69, "인트로 영상 완료")
-  if (
-    hookReport &&
-    (forcePart("hook") ||
-      renderCache.hookVideoSignature !== hookVideoSignature ||
-      !(await exists(hookVideo)))
-  ) {
-    await makeBodyVideo(
-      effectiveProject,
-      settings,
-      sourceFiles,
-      sources,
-      source.id,
-      hookReport.audio,
-      hookReport.scenes,
-      hookCaptionsAss,
-      hookTitleAss,
-      hookSourceAss,
-      hookVideo,
-      dimensions,
-      hookDurationSeconds
-    )
+  if (hookReport) {
+    const report = hookReport
+    videoJobs.push({
+      label: "핵심 훅 영상",
+      run: async () => {
+        if (
+          !forcePart("hook") &&
+          renderCache.hookVideoSignature === hookVideoSignature &&
+          (await exists(hookVideo))
+        ) {
+          return
+        }
+        await makeBodyVideo(
+          effectiveProject,
+          settings,
+          sourceFiles,
+          source.id,
+          report.audio,
+          report.scenes,
+          hookCaptionsAss,
+          hookTitleAss,
+          hookSourceAss,
+          hookVideo,
+          dimensions,
+          hookDurationSeconds
+        )
+      },
+    })
   }
-  await saveRenderStage({ hookVideoSignature })
-  await progress(73, "핵심 훅 영상 완료")
-  if (
-    leadReport &&
-    (forcePart("lead") ||
-      renderCache.leadVideoSignature !== leadVideoSignature ||
-      !(await exists(leadVideo)))
-  ) {
-    await makeBodyVideo(
-      effectiveProject,
-      settings,
-      sourceFiles,
-      sources,
-      source.id,
-      leadReport.audio,
-      leadReport.scenes,
-      leadCaptionsAss,
-      leadTitleAss,
-      leadSourceAss,
-      leadVideo,
-      dimensions,
-      leadDurationSeconds
-    )
+  if (leadReport) {
+    const report = leadReport
+    videoJobs.push({
+      label: "도입부 영상",
+      run: async () => {
+        if (
+          !forcePart("lead") &&
+          renderCache.leadVideoSignature === leadVideoSignature &&
+          (await exists(leadVideo))
+        ) {
+          return
+        }
+        await makeBodyVideo(
+          effectiveProject,
+          settings,
+          sourceFiles,
+          source.id,
+          report.audio,
+          report.scenes,
+          leadCaptionsAss,
+          leadTitleAss,
+          leadSourceAss,
+          leadVideo,
+          dimensions,
+          leadDurationSeconds
+        )
+      },
+    })
   }
-  await saveRenderStage({ leadVideoSignature })
-  await progress(78, "도입부 영상 완료")
-  if (
-    bodyReport &&
-    (forcePart("body") ||
-      renderCache.bodyVideoSignature !== bodyVideoSignature ||
-      !(await exists(bodyVideo)))
-  ) {
-    await makeBodyVideo(
-      effectiveProject,
-      settings,
-      sourceFiles,
-      sources,
-      source.id,
-      bodyReport.audio,
-      bodyReport.scenes,
-      bodyCaptionsAss,
-      bodyTitleAss,
-      bodySourceAss,
-      bodyVideo,
-      dimensions,
-      bodyDurationSeconds
-    )
+  if (bodyReport) {
+    const report = bodyReport
+    videoJobs.push({
+      label: "본문 영상",
+      run: async () => {
+        if (
+          !forcePart("body") &&
+          renderCache.bodyVideoSignature === bodyVideoSignature &&
+          (await exists(bodyVideo))
+        ) {
+          return
+        }
+        await makeBodyVideo(
+          effectiveProject,
+          settings,
+          sourceFiles,
+          source.id,
+          report.audio,
+          report.scenes,
+          bodyCaptionsAss,
+          bodyTitleAss,
+          bodySourceAss,
+          bodyVideo,
+          dimensions,
+          bodyDurationSeconds
+        )
+      },
+    })
   }
-  await saveRenderStage({ bodyVideoSignature })
-  await progress(87, "본문 영상 완료")
-  if (
-    outroReport &&
-    (forcePart("outro") ||
-      renderCache.outroVideoSignature !== outroVideoSignature ||
-      !(await exists(outroVideo)))
-  ) {
-    await makeBodyVideo(
-      effectiveProject,
-      settings,
-      sourceFiles,
-      sources,
-      source.id,
-      outroReport.audio,
-      outroReport.scenes,
-      outroCaptionsAss,
-      outroTitleAss,
-      outroSourceAss,
-      outroVideo,
-      dimensions,
-      outroDurationSeconds
-    )
+  if (outroReport) {
+    const report = outroReport
+    videoJobs.push({
+      label: "마무리 영상",
+      run: async () => {
+        if (
+          !forcePart("outro") &&
+          renderCache.outroVideoSignature === outroVideoSignature &&
+          (await exists(outroVideo))
+        ) {
+          return
+        }
+        await makeBodyVideo(
+          effectiveProject,
+          settings,
+          sourceFiles,
+          source.id,
+          report.audio,
+          report.scenes,
+          outroCaptionsAss,
+          outroTitleAss,
+          outroSourceAss,
+          outroVideo,
+          dimensions,
+          outroDurationSeconds
+        )
+      },
+    })
   }
-  await saveRenderStage({ outroVideoSignature })
-  await progress(92, "마무리 영상 완료")
+  let completedVideoJobs = 0
+  let videoProgress = Promise.resolve()
+  await runWithConcurrency(videoJobs, 2, async (job) => {
+    await job.run()
+    completedVideoJobs += 1
+    const percent =
+      60 + Math.round((32 * completedVideoJobs) / videoJobs.length)
+    videoProgress = videoProgress.then(() =>
+      progress(percent, `${job.label} 완료`)
+    )
+    await videoProgress
+  })
+  await saveRenderStage({
+    introVideoSignature,
+    hookVideoSignature,
+    leadVideoSignature,
+    bodyVideoSignature,
+    outroVideoSignature,
+  })
+  if (!videoJobs.length) await progress(92, "영상 준비 완료")
   if (
     force ||
     renderCache.joinedSignature !== joinedSignature ||
@@ -1211,15 +1364,21 @@ async function renderNewsClipExclusive(
       outro: outroVideo,
     }
     const parts = playbackOrder.map((part) => videosByPart[part])
-    await concatNewsClips(parts, joinedVideo, concatList, run)
+    await concatNewsClips(
+      parts,
+      joinedVideo,
+      concatList,
+      dimensions.preset,
+      run
+    )
   }
   await saveRenderStage({ joinedSignature })
   await progress(96, "영상 합치기 완료")
-  if (
+  const outputNeedsRender =
     force ||
     renderCache.outputSignature !== outputSignature ||
     !(await exists(finalVideo))
-  ) {
+  if (outputNeedsRender) {
     await applyBgm(effectiveProject, settings, joinedVideo, mixedVideo)
     if (mode === "final" && finalPlaybackRate > 1) {
       await applyFinalPlaybackRate(
@@ -1235,13 +1394,22 @@ async function renderNewsClipExclusive(
     mode === "final"
       ? finalPlaybackDuration(outputDurationSeconds, finalPlaybackRate)
       : outputDurationSeconds
-  await validateNewsClipOutput(
-    finalVideo,
-    dimensions,
-    renderedOutputDurationSeconds
-  )
+  // 성공한 검증 뒤에만 outputSignature를 저장한다. 따라서 같은 서명의 캐시는
+  // 매 요청마다 완성 영상을 처음부터 끝까지 다시 디코딩할 필요가 없다.
+  if (outputNeedsRender) {
+    await validateNewsClipOutput(
+      finalVideo,
+      dimensions,
+      renderedOutputDurationSeconds
+    )
+  }
   await saveRenderStage({ outputSignature })
-  if (mode === "final") {
+  if (
+    mode === "final" &&
+    (outputNeedsRender ||
+      !(await exists(titleFrame)) ||
+      !(await exists(thumbnail)))
+  ) {
     await run(ffmpegBin(), [
       "-y",
       "-ss",
@@ -1914,7 +2082,8 @@ async function synthesizeReport(
   provider: ResolvedNewsTtsProvider,
   transcripts: Map<string, TranscriptSegment[]>,
   part: "hook" | "lead" | "body" | "outro" = "body",
-  fullTts = false
+  fullTts = false,
+  playbackRate = NEWS_SOURCE_PLAYBACK_RATE
 ) {
   if (!scenes.length) {
     throw new Error("report-scenes-required")
@@ -1929,6 +2098,11 @@ async function synthesizeReport(
       part,
     })
   }
+  // 구간형·요약형 배속은 본문(원본 음성)에만 적용한다.
+  const sourceRate =
+    part === "body"
+      ? normalizeSourcePlaybackRate(playbackRate)
+      : NEWS_SOURCE_PLAYBACK_RATE
   const audioFiles: {
     path: string
     volume: number
@@ -1947,9 +2121,8 @@ async function synthesizeReport(
         source,
         start: scene.sourceStart,
         end: scene.sourceEnd,
-        // v7: 원배속. 이전 1.2배 캐시와 분리한다.
-        tighten: "v7-accurate-seek-rate-1",
-        playbackRate: NEWS_SOURCE_PLAYBACK_RATE,
+        tighten: "v8-body-source-rate",
+        playbackRate: sourceRate,
       }).slice(0, 16)
       const tightened = await tightenQuoteSegment({
         source,
@@ -1957,6 +2130,7 @@ async function synthesizeReport(
         end: scene.sourceEnd,
         folder,
         key: `${part}-${index + 1}-${key}`,
+        playbackRate: sourceRate,
       })
       audioFiles.push({
         path: tightened.audioPath,
@@ -1968,13 +2142,15 @@ async function synthesizeReport(
         quoteTranscriptAlignment(
           scene,
           transcripts.get(scene.sourceId || primarySourceId) ?? []
-        ).map((word) => ({
-          ...word,
-          // 인코더 패딩 때문에 추출 영상 길이가 수십 ms 달라도 단어 시간을
-          // 전체 길이에 비례 확대하지 않는다. 실제 원본 단어 시각을 유지한다.
-          start: roundDuration(Math.min(tightened.duration, word.start)),
-          end: roundDuration(Math.min(tightened.duration, word.end)),
-        }))
+        ).map((word) => {
+          const start = scaleQuoteTimelineSeconds(word.start, sourceRate)
+          const end = scaleQuoteTimelineSeconds(word.end, sourceRate)
+          return {
+            ...word,
+            start: roundDuration(Math.min(tightened.duration, start)),
+            end: roundDuration(Math.min(tightened.duration, end)),
+          }
+        })
       )
       tightVideoPaths.push(tightened.videoPath)
       continue
@@ -2238,50 +2414,51 @@ async function makeTitleVideo(
         "-f",
         "lavfi",
         "-i",
-        `color=c=#101114:s=${dimensions.width}x${dimensions.height}:r=30`,
+        `color=c=${NEWS_MEDIA_CANVAS_COLOR}:s=${dimensions.width}x${dimensions.height}:r=30`,
       ]
   const frameInput = frame ? ["-loop", "1", "-i", frame] : []
   const audioIndex = frame ? 2 : 1
-  const requestedIntroZoom = Number.isFinite(introStillZoom)
-    ? Math.max(1 / 3, Math.min(3, introStillZoom))
-    : 1
-  const useContainFit = backgroundFit === "contain"
-  const introZoomStart = useContainFit
-    ? requestedIntroZoom
-    : Math.max(1, requestedIntroZoom)
-  const introFocusX = Number.isFinite(introStillX)
-    ? Math.max(-50, Math.min(150, introStillX)) / 100
-    : 0.5
-  const introFocusY = Number.isFinite(introStillY)
-    ? Math.max(-50, Math.min(150, introStillY)) / 100
-    : 0.5
+  const introPlacement = normalizeNewsMediaPlacement({
+    fit: backgroundFit,
+    zoom: introStillZoom,
+    positionX: introStillX,
+    positionY: introStillY,
+  })
+  const useContainFit = introPlacement.fit === "contain"
+  const introZoomStart = introPlacement.zoom
+  const introFocusX = introPlacement.positionX / 100
+  const introFocusY = introPlacement.positionY / 100
   // 이미지의 확대값이 1배를 넘어가도 기본 contain을 유지한다. 여기서
   // cover로 바꾸면 편집 화면보다 기본 크롭이 한 번 더 적용된다.
   const normalizedMotion = normalizeNewsMediaMotion(introMotion, "zoom-in")
   const motionOversample = normalizedMotion === "none" ? 1 : 3
   const motionWidth = dimensions.width * motionOversample
   const motionHeight = dimensions.height * motionOversample
-  const staticScaleCrop = buildScaleCropFilter({
-    targetWidth: motionWidth,
-    targetHeight: motionHeight,
-    zoom: introZoomStart,
-    cropX: `(iw-ow)*${introFocusX.toFixed(4)}`,
-    cropY: `(ih-oh)*${introFocusY.toFixed(4)}`,
-    fit: useContainFit ? "contain" : "cover",
-    positionX: introFocusX,
-    positionY: introFocusY,
-  })
+  const mediaWidth = Math.max(2, Math.round(motionWidth * introZoomStart))
+  const mediaHeight = Math.max(2, Math.round(motionHeight * introZoomStart))
+  const mediaFit = useContainFit ? "decrease" : "increase"
+  const positionedBackground = [
+    `[0:v]scale=${mediaWidth}:${mediaHeight}:force_original_aspect_ratio=${mediaFit},setsar=1,format=rgba[title-media]`,
+    `color=c=${NEWS_MEDIA_CANVAS_FFMPEG_COLOR}:s=${motionWidth}x${motionHeight}:r=30:d=${Math.max(0.1, titleCardDurationSeconds)}[title-canvas]`,
+    // 프레임의 투명 창을 crop 경계로 쓰지 않는다. 브라우저와 동일하게
+    // 실제 미디어 레이어를 전체 9:16 캔버스 위에서 이동시킨 뒤, 프레임은
+    // 아래 frameFilter에서 별도 오버레이한다. 0~100% 밖의 값도 그대로
+    // 허용하므로 이미지를 캔버스 바깥까지 밀어 올릴 수 있다.
+    `[title-canvas][title-media]overlay=x='${newsMediaOverlayPositionExpression(introPlacement.positionX, "x")}':y='${newsMediaOverlayPositionExpression(introPlacement.positionY, "y")}':format=auto:shortest=1[title-positioned]`,
+  ].join(";")
   const motionFilter = buildMediaMotionFilter({
     motion: normalizedMotion,
     targetWidth: dimensions.width,
     targetHeight: dimensions.height,
     durationSeconds: titleCardDurationSeconds,
     inputIsStill: true,
+    originX: introFocusX,
+    originY: introFocusY,
   })
   const animatedBackground = motionFilter
-    ? `${staticScaleCrop},${motionFilter}`
-    : staticScaleCrop
-  const baseFilter = `[0:v]${animatedBackground},fps=30,setsar=1[title-bg]`
+    ? `[title-positioned]${motionFilter},fps=30,setsar=1[title-bg]`
+    : `[title-positioned]fps=30,setsar=1[title-bg]`
+  const baseFilter = `${positionedBackground};${animatedBackground}`
   const frameFilter = frame
     ? `;[1:v]scale=${dimensions.width}:${dimensions.height}:force_original_aspect_ratio=decrease,pad=${dimensions.width}:${dimensions.height}:(ow-iw)/2:(oh-ih)/2:color=black@0,format=rgba,setsar=1[title-frame];[title-bg][title-frame]overlay=0:0:format=auto[title-composed]`
     : ""
@@ -2314,7 +2491,6 @@ async function makeBodyVideo(
   project: NewsClipProject,
   settings: NewsClipSettings,
   sources: Map<string, string>,
-  sourceRecords: Map<string, NewsSource>,
   primarySourceId: string,
   reportAudio: string,
   scenes: TimedReportScene[],
@@ -2395,37 +2571,47 @@ async function makeBodyVideo(
     const motionWidth = canvasWidth * motionOversample
     const motionHeight = canvasHeight * motionOversample
     const crop = scene.crop ?? project.crop
-    const sceneZoom = Math.max(1 / 3, Math.min(3, crop.zoom))
-    const sceneCropX = `(iw-ow)*${Math.max(-50, Math.min(150, crop.x)) / 100}`
-    const sceneCropY = `(ih-oh)*${Math.max(-50, Math.min(150, crop.y)) / 100}`
-    const sceneSource = sourceRecords.get(sceneSourceId)
-    const sceneFit = scene.fit ?? "cover"
-    const scaleCrop = buildScaleCropFilter({
-      targetWidth: motionWidth,
-      targetHeight: motionHeight,
-      zoom: sceneZoom,
-      cropX: sceneCropX,
-      cropY: sceneCropY,
-      fit: sceneFit,
-      positionX: crop.x / 100,
-      positionY: crop.y / 100,
+    const placement = normalizeNewsMediaPlacement({
+      fit: scene.fit ?? "cover",
+      zoom: crop.zoom,
+      positionX: crop.x,
+      positionY: crop.y,
     })
-    const inputIsStill =
-      sceneSource?.mediaType === "image" ||
-      reportSceneVisualMode(scene) === "still"
+    const mediaWidth = Math.max(2, Math.round(motionWidth * placement.zoom))
+    const mediaHeight = Math.max(2, Math.round(motionHeight * placement.zoom))
+    const mediaFit = placement.fit === "contain" ? "decrease" : "increase"
+    const positionX = placement.positionX / 100
+    const positionY = placement.positionY / 100
     const motionFilter = buildMediaMotionFilter({
       motion: sceneMotion,
       targetWidth: canvasWidth,
       targetHeight: canvasHeight,
       durationSeconds: renderDuration,
-      inputIsStill,
+      // source stream is padded to the exact scene duration before placement.
+      inputIsStill: false,
+      originX: positionX,
+      originY: positionY,
     })
-    const animatedScaleCrop = motionFilter
-      ? `${scaleCrop},${motionFilter}`
-      : scaleCrop
-    // 원본 푸티지 원배속. fps만 고정해 타임라인을 안정적으로 맞춘다.
-    const speed = `${sourceVideoSetpts(NEWS_SOURCE_PLAYBACK_RATE)},fps=30`
-    const finish = `tpad=stop_mode=clone:stop_duration=${renderDuration},trim=duration=${renderDuration},setpts=PTS-STARTPTS[scene${index}]`
+    const rawLabel = `scene${index}raw`
+    const mediaLabel = `scene${index}media`
+    const canvasLabel = `scene${index}canvas`
+    const positionedLabel = `scene${index}positioned`
+    const rawFinish = `fps=30,tpad=stop_mode=clone:stop_duration=${renderDuration},trim=duration=${renderDuration},setpts=PTS-STARTPTS[${rawLabel}]`
+    const positionedFinish = motionFilter
+      ? `[${positionedLabel}]${motionFilter},fps=30,format=yuv420p,setsar=1,trim=duration=${renderDuration},setpts=PTS-STARTPTS[scene${index}]`
+      : `[${positionedLabel}]fps=30,format=yuv420p,setsar=1,trim=duration=${renderDuration},setpts=PTS-STARTPTS[scene${index}]`
+    const placeRawScene = [
+      `[${rawLabel}]scale=${mediaWidth}:${mediaHeight}:force_original_aspect_ratio=${mediaFit}:force_divisible_by=2,setsar=1,format=rgba[${mediaLabel}]`,
+      `color=c=${NEWS_MEDIA_CANVAS_FFMPEG_COLOR}:s=${motionWidth}x${motionHeight}:r=30:d=${renderDuration}[${canvasLabel}]`,
+      `[${canvasLabel}][${mediaLabel}]overlay=x='${newsMediaOverlayPositionExpression(placement.positionX, "x")}':y='${newsMediaOverlayPositionExpression(placement.positionY, "y")}':format=auto:shortest=1[${positionedLabel}]`,
+      positionedFinish,
+    ].join(";")
+    // 본문 원본은 tighten 단계에서 배속 적용. 여기 폴백만 프로젝트 배속을 쓴다.
+    const bodySourceRate =
+      project.productionMode === "buildup2"
+        ? normalizeSourcePlaybackRate(project.sourcePlaybackRate)
+        : NEWS_SOURCE_PLAYBACK_RATE
+    const speed = `${sourceVideoSetpts(bodySourceRate)},fps=30`
     if (reportSceneVisualMode(scene) === "still") {
       const stillAt = Math.max(
         0,
@@ -2438,7 +2624,7 @@ async function makeBodyVideo(
         sourceDurationSeconds,
         Math.max(stillAt + 0.04, stillAt + 1 / 30)
       )
-      return `[${sourceInputIndex}:v]trim=start=${stillAt}:end=${stillEnd},setpts=PTS-STARTPTS,${animatedScaleCrop},fps=30,${finish}`
+      return `[${sourceInputIndex}:v]trim=start=${stillAt}:end=${stillEnd},setpts=PTS-STARTPTS,${rawFinish};${placeRawScene}`
     }
     if (reportSceneAudioMode(scene) === "original") {
       const tightIndex = scene.tightVideoPath
@@ -2446,14 +2632,14 @@ async function makeBodyVideo(
         : undefined
       if (tightIndex !== undefined) {
         // quote-tighten 단계에서 이미 컷·원배속 적용됨
-        return `[${tightIndex}:v]setpts=PTS-STARTPTS,${animatedScaleCrop},${finish}`
+        return `[${tightIndex}:v]setpts=PTS-STARTPTS,${rawFinish};${placeRawScene}`
       }
       const baseSourceRange = fitSceneSourceRange(
         scene,
-        sourceFootageSecondsForOutput(duration),
+        sourceFootageSecondsForOutput(duration, bodySourceRate),
         sourceDurationSeconds
       )
-      return `[${sourceInputIndex}:v]trim=start=${baseSourceRange.start}:end=${baseSourceRange.end},setpts=PTS-STARTPTS,${speed},${animatedScaleCrop},${finish}`
+      return `[${sourceInputIndex}:v]trim=start=${baseSourceRange.start}:end=${baseSourceRange.end},setpts=PTS-STARTPTS,${speed},${rawFinish};${placeRawScene}`
     }
     if (project.productionMode === "report") {
       // 보도형의 시간축은 TTS가 고정한다. 사용자가 고른 첫 프레임은
@@ -2463,7 +2649,7 @@ async function makeBodyVideo(
         sourceFootageSecondsForOutput(renderDuration),
         sourceDurationSeconds
       )
-      return `[${sourceInputIndex}:v]trim=start=${originalRange.start}:end=${originalRange.end},setpts=PTS-STARTPTS,${speed},${animatedScaleCrop},${finish}`
+      return `[${sourceInputIndex}:v]trim=start=${originalRange.start}:end=${originalRange.end},setpts=PTS-STARTPTS,${speed},${rawFinish};${placeRawScene}`
     }
     const footageNeed = sourceFootageSecondsForOutput(renderDuration)
     const baseSourceRange = fitSceneSourceRange(
@@ -2482,16 +2668,16 @@ async function makeBodyVideo(
     )
     if (packed.length <= 1) {
       const only = packed[0] ?? baseSourceRange
-      return `[${sourceInputIndex}:v]trim=start=${only.start}:end=${only.end},setpts=PTS-STARTPTS,${speed},${animatedScaleCrop},${finish}`
+      return `[${sourceInputIndex}:v]trim=start=${only.start}:end=${only.end},setpts=PTS-STARTPTS,${speed},${rawFinish};${placeRawScene}`
     }
     const pieces = packed.map((keep, pieceIndex) => {
       const label = `s${index}p${pieceIndex}`
-      return `[${sourceInputIndex}:v]trim=start=${keep.start}:end=${keep.end},setpts=PTS-STARTPTS,${speed},${animatedScaleCrop}[${label}]`
+      return `[${sourceInputIndex}:v]trim=start=${keep.start}:end=${keep.end},setpts=PTS-STARTPTS,${speed}[${label}]`
     })
     const concatLabels = packed
       .map((_, pieceIndex) => `[s${index}p${pieceIndex}]`)
       .join("")
-    return `${pieces.join(";")};${concatLabels}concat=n=${packed.length}:v=1:a=0,${finish}`
+    return `${pieces.join(";")};${concatLabels}concat=n=${packed.length}:v=1:a=0,${rawFinish};${placeRawScene}`
   })
   const concatInputs = visualScenes
     .map((_, index) => `[scene${index}]`)
@@ -2997,6 +3183,41 @@ function run(bin: string, args: string[]) {
   return runWithRetry(bin, args, 2)
 }
 
+async function runWithConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<void>
+) {
+  if (!items.length) return
+  let nextIndex = 0
+  let failed = false
+  let failure: unknown
+  const workerCount = Math.min(
+    items.length,
+    Math.max(1, Math.floor(concurrency))
+  )
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        if (failed) return
+        const index = nextIndex
+        nextIndex += 1
+        if (index >= items.length) return
+        try {
+          await worker(items[index]!, index)
+        } catch (error) {
+          if (!failed) {
+            failed = true
+            failure = error
+          }
+          return
+        }
+      }
+    })
+  )
+  if (failed) throw failure
+}
+
 async function runWithRetry(bin: string, args: string[], attempts: number) {
   let lastError: unknown = new Error("ffmpeg-failed")
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
@@ -3047,11 +3268,47 @@ async function runOnce(bin: string, args: string[]) {
   }
 }
 
-function mediaDuration(input: string) {
+type MediaDurationCacheEntry = {
+  size: number
+  mtimeMs: number
+  result: Promise<number>
+}
+
+const MEDIA_DURATION_CACHE_LIMIT = 256
+const mediaDurationCache = new Map<string, MediaDurationCacheEntry>()
+
+async function mediaDuration(input: string) {
+  const file = await stat(input)
+  const cached = mediaDurationCache.get(input)
+  if (cached && cached.size === file.size && cached.mtimeMs === file.mtimeMs) {
+    // 최근 사용한 항목을 뒤로 보내 간단한 LRU로 유지한다.
+    mediaDurationCache.delete(input)
+    mediaDurationCache.set(input, cached)
+    return cached.result
+  }
+  const result = probeMediaDuration(input)
+  const entry = { size: file.size, mtimeMs: file.mtimeMs, result }
+  mediaDurationCache.set(input, entry)
+  while (mediaDurationCache.size > MEDIA_DURATION_CACHE_LIMIT) {
+    const oldest = mediaDurationCache.keys().next().value
+    if (typeof oldest !== "string") break
+    mediaDurationCache.delete(oldest)
+  }
+  try {
+    return await result
+  } catch (error) {
+    if (mediaDurationCache.get(input) === entry) {
+      mediaDurationCache.delete(input)
+    }
+    throw error
+  }
+}
+
+function probeMediaDuration(input: string) {
   return new Promise<number>((resolve, reject) => {
     const child = spawn(
       ffmpegBin(),
-      ["-hide_banner", "-i", input, "-f", "null", "-"],
+      ["-nostdin", "-hide_banner", "-i", input],
       { stdio: ["ignore", "ignore", "pipe"] }
     )
     let stderr = ""

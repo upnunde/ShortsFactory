@@ -43,6 +43,7 @@ const EMPTY: Record<AccountPlatform, AccountStatus> = {
   youtube: {
     hasApp: false,
     connected: false,
+    needsReconnect: false,
     accountId: null,
     accountName: null,
     avatarUrl: null,
@@ -50,6 +51,7 @@ const EMPTY: Record<AccountPlatform, AccountStatus> = {
   instagram: {
     hasApp: false,
     connected: false,
+    needsReconnect: false,
     accountId: null,
     accountName: null,
     avatarUrl: null,
@@ -57,6 +59,7 @@ const EMPTY: Record<AccountPlatform, AccountStatus> = {
   tiktok: {
     hasApp: false,
     connected: false,
+    needsReconnect: false,
     accountId: null,
     accountName: null,
     avatarUrl: null,
@@ -186,14 +189,20 @@ function AccountCard({
           color={status.connected ? "success" : "warning"}
           variant="soft"
         >
-          {status.connected ? status.accountName || "연결됨" : "연결 안 됨"}
+          {status.needsReconnect
+            ? "다시 연결 필요"
+            : status.connected
+              ? status.accountName || "연결됨"
+              : "연결 안 됨"}
         </Chip>
       </Card.Header>
       <Card.Content className="flex flex-col gap-4">
         <p className="text-sm text-muted">
-          {status.connected
-            ? "이 컴퓨터에 로그인되어 있습니다."
-            : platform.hint}
+          {status.needsReconnect
+            ? "로그인이 만료됐습니다. 다시 로그인하면 기존 채널에 이어서 업로드합니다."
+            : status.connected
+              ? "이 컴퓨터에 로그인되어 있습니다."
+              : platform.hint}
         </p>
         {status.connected && status.accountId ? (
           <p className="text-sm break-all text-muted">{status.accountId}</p>
@@ -227,9 +236,18 @@ function AccountCard({
         )}
         <div className="flex gap-2">
           {status.connected ? (
-            <Button variant="outline" isDisabled={pending} onPress={disconnect}>
-              연결 해제
-            </Button>
+            <>
+              <Button isDisabled={pending} onPress={connect}>
+                다시 로그인
+              </Button>
+              <Button
+                variant="outline"
+                isDisabled={pending}
+                onPress={disconnect}
+              >
+                연결 해제
+              </Button>
+            </>
           ) : (
             <Button
               isDisabled={
@@ -239,7 +257,7 @@ function AccountCard({
               }
               onPress={connect}
             >
-              로그인
+              {status.needsReconnect ? "다시 로그인" : "로그인"}
             </Button>
           )}
         </div>

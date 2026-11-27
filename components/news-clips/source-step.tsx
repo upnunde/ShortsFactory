@@ -54,6 +54,7 @@ export function NewsClipSourceStep({
   progress,
   historySave,
   onNewProject,
+  onStartReportScript,
   onTranscript,
   onIssueSearch,
   onSourceSearch,
@@ -80,6 +81,7 @@ export function NewsClipSourceStep({
   progress: number | null
   historySave: WorkspaceHistorySaveProps
   onNewProject: () => void
+  onStartReportScript: () => void
   onTranscript: (value: string) => void
   onIssueSearch: (patch: Partial<NewsIssueSearchState>) => void
   onSourceSearch: (patch: Partial<NewsSourceSearchState>) => void
@@ -510,15 +512,29 @@ export function NewsClipSourceStep({
                           : "전체 TTS · 관련 자료 자동 배치"}
                     </p>
                   </div>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="shrink-0"
-                    isDisabled={busy.startsWith("auto:")}
-                    onPress={onNewProject}
-                  >
-                    새로 만들기
-                  </Button>
+                  <div className="flex shrink-0 items-center gap-2">
+                    {!isBuildup2 ? (
+                      <Button
+                        size="sm"
+                        isDisabled={busy !== ""}
+                        onPress={onStartReportScript}
+                      >
+                        <LoadingButtonLabel
+                          loading={busyMatches(busy, "direct-report")}
+                          label="대본부터 시작"
+                          loadingLabel="준비 중"
+                        />
+                      </Button>
+                    ) : null}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      isDisabled={busy.startsWith("auto:")}
+                      onPress={onNewProject}
+                    >
+                      새로 만들기
+                    </Button>
+                  </div>
                 </div>
               </Card.Content>
               <Card.Content className="flex flex-col gap-3">
@@ -755,6 +771,7 @@ export function NewsClipSourceStep({
                                   ? "핵심 정리 중"
                                   : "영상 확인 중"
                               }
+                              progress={selecting ? progress : null}
                             />
                           </Button>
                         </div>

@@ -44,10 +44,20 @@ import {
   buttonBusyDisabled,
 } from "@/components/news-clips/loading-button-label"
 import { introStillTime, selectIntroStillRange } from "@/lib/news-clips/intro"
-import { NEWS_SOURCE_PLAYBACK_RATE } from "@/lib/news-clips/playback"
+import {
+  NEWS_SOURCE_PLAYBACK_RATE,
+  SOURCE_PLAYBACK_RATES,
+  normalizeSourcePlaybackRate,
+} from "@/lib/news-clips/playback"
 import { newsRenderSettingsKey } from "@/lib/news-clips/render-key"
 import {
   NEWS_MEDIA_MOTION_OPTIONS,
+  NEWS_MEDIA_POSITION_CENTER,
+  NEWS_MEDIA_POSITION_MAX,
+  NEWS_MEDIA_POSITION_MIN,
+  NEWS_MEDIA_ZOOM_MAX,
+  NEWS_MEDIA_ZOOM_MIN,
+  newsMediaPlacementPercent,
   newsMediaMotionAmount,
   normalizeNewsMediaMotion,
 } from "@/lib/news-clips/video-fit"
@@ -93,6 +103,7 @@ import {
   removeTrailingCtaFromLead,
   reportScenePart,
   splitScenesByClipPart,
+  syncReportSubtitleEdit,
   syncSceneNarrationFromSubtitles,
 } from "@/lib/news-clips/clip-parts"
 import {
@@ -218,14 +229,14 @@ type IntroVisualBaseline = {
 
 type VisualUploadTarget = { type: "intro" } | { type: "scene"; sceneId: string }
 
-/** 위치 슬라이더: 프레임 밖 이동까지 허용한다. */
-const POSITION_SLIDER_MIN = -50
-const POSITION_SLIDER_MAX = 150
-const POSITION_SLIDER_CENTER = 50
+/** 인트로·본문·마무리가 같은 미디어 좌표 계약을 쓴다. */
+const POSITION_SLIDER_MIN = NEWS_MEDIA_POSITION_MIN
+const POSITION_SLIDER_MAX = NEWS_MEDIA_POSITION_MAX
+const POSITION_SLIDER_CENTER = NEWS_MEDIA_POSITION_CENTER
 
 /** 확대 슬라이더: 중앙(1)이 1:1, 축소·확대 각 200%(1/3~3배). */
-const ZOOM_SLIDER_MIN = 1 / 3
-const ZOOM_SLIDER_MAX = 3
+const ZOOM_SLIDER_MIN = NEWS_MEDIA_ZOOM_MIN
+const ZOOM_SLIDER_MAX = NEWS_MEDIA_ZOOM_MAX
 const ZOOM_SLIDER_CENTER = 1
 
 const HOOK_MIN_DURATION_SECONDS = 0.8
@@ -304,8 +315,14 @@ function composePartScripts(
 
 function syncNarrationFromSubtitleEdit(
   project: NewsClipProject,
-  subtitles: NewsClipProject["subtitles"]
+  subtitles: NewsClipProject["subtitles"],
+  affectedSceneId?: string
 ) {
+  if (project.productionMode === "report") {
+    return syncReportSubtitleEdit(project, subtitles, affectedSceneId)
+  }
+  // 빌드업형 본문은 원본 영상이 기준이지만 서두·마무리는 TTS 대본과
+  // 자막을 같은 문구로 유지한다.
   const reportScenes = syncSceneNarrationFromSubtitles(
     project.reportScenes,
     subtitles,
@@ -323,19 +340,6 @@ function syncNarrationFromSubtitleEdit(
     parts.body,
     parts.outro
   )
-  if (project.productionMode === "report") {
-    return {
-      subtitles,
-      reportScenes,
-      reportScript,
-      // 보도형은 대본 → TTS → 단어 타임스탬프가 기준이다.
-      // 자막 시간을 먼저 잠그지 않고 다시 만든 TTS에서 매번 계산한다.
-      subtitleTimingsLocked: false,
-    }
-  }
-  // 4번은 확정된 음성·영상 타임라인 위의 자막 오버레이 편집 단계다.
-  // 빌드업형 본문은 원본 영상이 기준이지만 서두·마무리는 TTS 대본과 자막을
-  // 같은 문구로 유지한다.
   return {
     subtitles,
     reportScenes,
@@ -362,6 +366,7 @@ export function NewsClipReviewStep({
   mode,
   project,
   settings,
+  expectedYoutubeChannelId,
   note,
   busy,
   previewProgress,
@@ -382,6 +387,7 @@ export function NewsClipReviewStep({
   mode: ReviewMode
   project: NewsClipProject
   settings: NewsClipSettings
+  expectedYoutubeChannelId: string
   note: string
   busy: string
   previewProgress: number | null
@@ -490,6 +496,7 @@ export function NewsClipReviewStep({
     return { projectId: project.id, savedValue: value, value }
   })
   const editingTitleRef = useRef(false)
+  const titleReviewDirtyRef = useRef(false)
   const editingReportScriptRef = useRef(false)
   const scriptReviewDirtyRef = useRef(false)
   const reportScriptTextareaRef = useRef<HTMLTextAreaElement | null>(null)
@@ -501,6 +508,8 @@ export function NewsClipReviewStep({
   const [sourcePanelOpen, setSourcePanelOpen] = useState(false)
   const [audioPanelOpen, setAudioPanelOpen] = useState(false)
   const [youtubeBusy, setYoutubeBusy] = useState(false)
+  const [youtubeReconnectRequired, setYoutubeReconnectRequired] =
+    useState(false)
   const [downloadBusy, setDownloadBusy] = useState<"video" | "thumbnail" | "">(
     ""
   )
@@ -512,6 +521,14 @@ export function NewsClipReviewStep({
     finalPlaybackChoice.projectId === project.id
       ? finalPlaybackChoice.rate
       : normalizeFinalPlaybackRate(project.finalPlaybackRate)
+  const [sourcePlaybackChoice, setSourcePlaybackChoice] = useState(() => ({
+    projectId: project.id,
+    rate: normalizeSourcePlaybackRate(project.sourcePlaybackRate),
+  }))
+  const sourcePlaybackRate =
+    sourcePlaybackChoice.projectId === project.id
+      ? sourcePlaybackChoice.rate
+      : normalizeSourcePlaybackRate(project.sourcePlaybackRate)
   const [scheduledAtChoice, setScheduledAtChoice] = useState(() => ({
     projectId: project.id,
     savedAt: project.youtubeScheduledAt,
@@ -655,11 +672,17 @@ export function NewsClipReviewStep({
   const introMotionPreviewStyle = {
     ...mediaMotionStyle(
       introLayout.introMotion,
-      introMediaZoom,
+      1,
       project.titleCardDurationSeconds || 2.8
     ),
     transformOrigin: `${introLayout.introStillX}% ${introLayout.introStillY}%`,
-    objectPosition: `${introLayout.introStillX}% ${introLayout.introStillY}%`,
+  }
+  // 편집 화면은 영상 0초의 구도를 기준으로 맞춘다. CSS 애니메이션이
+  // 독립적으로 끝까지 재생되면 FFmpeg 결과의 0초와 다른 확대 상태가 된다.
+  if (introLayout.introMotion !== "none") {
+    introMotionPreviewStyle.animationDelay = "0s"
+    introMotionPreviewStyle.animationPlayState = "paused"
+    introMotionPreviewStyle.animationFillMode = "both"
   }
   const titleDraft = composeIntroTitle(titleLine1Draft, titleLine2Draft)
   const baselineTitle = composeIntroTitle(
@@ -805,6 +828,16 @@ export function NewsClipReviewStep({
       ? scheduledAtChoice.value
       : savedScheduledAt
   const scheduledAtDirty = scheduledAtDraft !== savedScheduledAt
+  const youtubeReconnectUrl = (() => {
+    const query = new URLSearchParams({
+      profileId: project.profileId,
+      returnTo: "news",
+    })
+    if (expectedYoutubeChannelId) {
+      query.set("expectedAccountId", expectedYoutubeChannelId)
+    }
+    return `/api/accounts/youtube/start?${query.toString()}`
+  })()
   const busyProgress = operationProgressPercent(operationProgress, busy)
   const voiceProgress = operationProgressPercent(
     operationProgress,
@@ -833,7 +866,32 @@ export function NewsClipReviewStep({
   )
 
   useEffect(() => {
+    if (mode !== "final") return
+    const controller = new AbortController()
+    void fetch(
+      `/api/accounts?profileId=${encodeURIComponent(project.profileId)}`,
+      { cache: "no-store", signal: controller.signal }
+    )
+      .then(async (response) => {
+        if (!response.ok) return null
+        return (await response.json()) as {
+          youtube?: { connected?: boolean; needsReconnect?: boolean }
+        }
+      })
+      .then((status) => {
+        if (!status || controller.signal.aborted) return
+        setYoutubeReconnectRequired(
+          status.youtube?.needsReconnect === true ||
+            status.youtube?.connected !== true
+        )
+      })
+      .catch(() => undefined)
+    return () => controller.abort()
+  }, [mode, project.profileId])
+
+  useEffect(() => {
     if (editingTitleRef.current) return
+    if (titleReviewDirtyRef.current) return
     const [firstLine, secondLine] = fittedTitleLines(
       project.title,
       settings.titleCardText,
@@ -1464,22 +1522,45 @@ export function NewsClipReviewStep({
         onNote("선택된 후보 구간이 없습니다.")
         return
       }
-      const mainScript = [leadText, bodyText].filter(Boolean).join("\n")
       const completeReportScript = composePartScripts(
         project.productionMode,
         leadText,
         bodyText,
         outroText
       )
+      const currentParts = splitScenesByClipPart(
+        project.reportScenes,
+        project.productionMode
+      )
+      // 서두와 본문을 한 문자열로 다시 나누면 문장 수가 바뀔 때 기존 scene
+      // 인덱스를 따라 part 경계가 밀린다. 저장한 구간만 다시 만들고 나머지
+      // 구간의 문구와 화면 설정은 그대로 둔다.
+      const leadScenes =
+        target === "lead"
+          ? buildReportScenes(
+              leadText,
+              project.transcript,
+              candidate.sourceStart,
+              candidate.sourceEnd,
+              currentParts.lead,
+              project.source?.id ?? "",
+              { forcedPart: "lead" }
+            )
+          : currentParts.lead
+      const bodyScenes =
+        target === "body"
+          ? buildReportScenes(
+              bodyText,
+              project.transcript,
+              candidate.sourceStart,
+              candidate.sourceEnd,
+              currentParts.body,
+              project.source?.id ?? "",
+              { forcedPart: "body" }
+            )
+          : currentParts.body
       const reportScenes = appendEndCtaScenes(
-        buildReportScenes(
-          mainScript,
-          project.transcript,
-          candidate.sourceStart,
-          candidate.sourceEnd,
-          project.reportScenes.filter((scene) => !isEndCtaScene(scene)),
-          project.source?.id ?? ""
-        ),
+        [...leadScenes, ...bodyScenes, ...currentParts.outro],
         outroText,
         project.source?.id ?? ""
       )
@@ -1493,14 +1574,69 @@ export function NewsClipReviewStep({
         settings,
         { rebuildSubtitles: true }
       )
+      if (prepared.reason === "title-required") {
+        onProject({
+          reportScript: completeReportScript,
+          reportScenes,
+          subtitles: project.subtitles,
+          subtitleTimingsLocked: false,
+          titleCardDurationSeconds: 0,
+          renderSignature: "",
+        })
+        onNote(
+          target === "lead"
+            ? "서두를 저장했습니다. 인트로 제목도 입력해 주세요."
+            : target === "body"
+              ? "본문을 저장했습니다. 인트로 제목도 입력해 주세요."
+              : "마무리를 저장했습니다. 인트로 제목도 입력해 주세요."
+        )
+        return
+      }
       if (prepared.reason) {
         onNote("수정한 구간을 저장하지 못했습니다.")
         return
       }
+      const currentSubtitleParts = partitionSubtitlesByPart(
+        project.subtitles,
+        currentParts.lead,
+        currentParts.body,
+        currentParts.hook
+      )
+      const freshSceneParts = splitScenesByClipPart(
+        prepared.project.reportScenes,
+        prepared.project.productionMode
+      )
+      const freshSubtitleParts = partitionSubtitlesByPart(
+        prepared.project.subtitles,
+        freshSceneParts.lead,
+        freshSceneParts.body,
+        freshSceneParts.hook
+      )
+      const subtitles =
+        target === "lead"
+          ? [
+              ...currentSubtitleParts.hook,
+              ...freshSubtitleParts.lead,
+              ...currentSubtitleParts.body,
+              ...currentSubtitleParts.outro,
+            ]
+          : target === "body"
+            ? [
+                ...currentSubtitleParts.hook,
+                ...currentSubtitleParts.lead,
+                ...freshSubtitleParts.body,
+                ...currentSubtitleParts.outro,
+              ]
+            : [
+                ...currentSubtitleParts.hook,
+                ...currentSubtitleParts.lead,
+                ...currentSubtitleParts.body,
+                ...freshSubtitleParts.outro,
+              ]
       onProject({
         reportScript: prepared.project.reportScript,
         reportScenes: prepared.project.reportScenes,
-        subtitles: prepared.project.subtitles,
+        subtitles,
         subtitleTimingsLocked: false,
         outputDurationSeconds: prepared.project.outputDurationSeconds,
         titleCardDurationSeconds: 0,
@@ -1601,8 +1737,9 @@ export function NewsClipReviewStep({
   function finishPreviewPartScript() {
     if (
       mode === "preview" &&
-      project.productionMode === "buildup2" &&
-      (compositionPane === "lead" || compositionPane === "outro")
+      (compositionPane === "lead" ||
+        compositionPane === "body" ||
+        compositionPane === "outro")
     ) {
       savePartScript(compositionPane)
       return
@@ -1613,6 +1750,7 @@ export function NewsClipReviewStep({
   }
 
   function finishTitleEdit(title: string) {
+    titleReviewDirtyRef.current = false
     const bodyDuration = estimateReportScenesDuration(
       project.reportScenes,
       settings.titleVoiceRate
@@ -2486,14 +2624,20 @@ export function NewsClipReviewStep({
       })
       const body = (await response.json()) as {
         message?: string
+        code?: string
         videoId?: string
         url?: string
         thumbnailApplied?: boolean
       }
       if (!response.ok || !body.videoId || !body.url) {
+        setYoutubeReconnectRequired(
+          body.code === "youtube-not-connected" ||
+            body.code === "youtube-refresh-failed"
+        )
         onNote(body.message || "YouTube에 업로드하지 못했습니다.")
         return null
       }
+      setYoutubeReconnectRequired(false)
       onOperationProgress(progressKey, runId, 100)
       return {
         videoId: body.videoId,
@@ -2535,6 +2679,10 @@ export function NewsClipReviewStep({
   }
 
   async function uploadFinalToYoutube() {
+    if (youtubeReconnectRequired) {
+      window.location.href = youtubeReconnectUrl
+      return
+    }
     const reuploading = Boolean(project.youtubeUploadUrl)
     const youtubeScheduledAt = scheduledAtDraft.trim() || savedScheduledAt
     const targetProject = { ...project, youtubeScheduledAt }
@@ -2848,7 +2996,16 @@ export function NewsClipReviewStep({
         )
         return null
       }
-      if (mode !== "script") finishTitleEdit(titleDraft)
+      if (mode !== "script") {
+        finishTitleEdit(titleDraft)
+        // finishTitleEdit가 프로젝트 revision을 한 번 올린다.
+        // 렌더 요청 draft도 같은 revision을 써야 완료 응답이
+        // 이전 미리보기로 오판되어 버려지지 않는다.
+        draft = {
+          ...draft,
+          editorialRevision: draft.editorialRevision + 1,
+        }
+      }
       draft = {
         ...draft,
         title: titleDraft,
@@ -2900,7 +3057,13 @@ export function NewsClipReviewStep({
             draft.reportScenes,
             draft.source?.id ?? ""
           )
-      if (mode !== "script") finishReportScript(scriptForSave)
+      if (mode !== "script") {
+        finishReportScript(scriptForSave)
+        draft = {
+          ...draft,
+          editorialRevision: draft.editorialRevision + 1,
+        }
+      }
       const prepared = prepareRenderProject(
         {
           ...draft,
@@ -3017,7 +3180,11 @@ export function NewsClipReviewStep({
           updatedAt: new Date().toISOString(),
         }
       : prepared
-    if (changed) onProject(draft)
+    if (changed) {
+      if (titleDirty) titleReviewDirtyRef.current = false
+      if (reportScriptDirty) scriptReviewDirtyRef.current = false
+      onProject(draft)
+    }
     const visualDraft = await onPrepareVisualAssets(draft)
     if (!visualDraft) return
     const created = await onPreview(true, {
@@ -3268,7 +3435,9 @@ export function NewsClipReviewStep({
                   >
                     {FINAL_PLAYBACK_RATES.map((rate) => (
                       <option key={rate} value={rate}>
-                        {`배속 ${rate.toFixed(1)}배`}
+                        {rate === 1
+                          ? "원배속 1.0배"
+                          : `배속 ${rate.toFixed(1)}배`}
                       </option>
                     ))}
                   </select>
@@ -3310,7 +3479,11 @@ export function NewsClipReviewStep({
                   <LoadingButtonLabel
                     loading={youtubeBusy}
                     label={
-                      project.youtubeUploadUrl ? "다시 올리기" : "유튜브 올리기"
+                      youtubeReconnectRequired
+                        ? "유튜브 다시 연결"
+                        : project.youtubeUploadUrl
+                          ? "다시 올리기"
+                          : "유튜브 올리기"
                     }
                     loadingLabel="업로드 중"
                     progress={youtubeProgress}
@@ -3447,6 +3620,7 @@ export function NewsClipReviewStep({
                             videoRef={scriptFrameVideoRef}
                             src={introVideoUrl}
                             fit={introLayout.introStillFit}
+                            zoom={introMediaZoom}
                             positionX={introLayout.introStillX}
                             positionY={introLayout.introStillY}
                             mediaStyle={introMotionPreviewStyle}
@@ -3581,15 +3755,22 @@ export function NewsClipReviewStep({
                     </div>
                   ) : mode === "final" || showPartPreview ? (
                     renderedVideoUrl ? (
-                      <video
-                        ref={renderedVideoRef}
-                        // 서명 변경(내용 수정)으로 플레이어를 리마운트하지 않는다. URL이 바뀔 때만 교체.
-                        key={`${renderedVideoUrl}-${compositionPane}`}
-                        src={renderedVideoUrl}
-                        controls
-                        playsInline
-                        className="aspect-[9/16] w-full rounded-2xl bg-black shadow-xl"
-                      />
+                      <div className="relative">
+                        <video
+                          ref={renderedVideoRef}
+                          // 서명 변경(내용 수정)으로 플레이어를 리마운트하지 않는다. URL이 바뀔 때만 교체.
+                          key={`${renderedVideoUrl}-${compositionPane}`}
+                          src={renderedVideoUrl}
+                          controls
+                          playsInline
+                          className="aspect-[9/16] w-full rounded-2xl bg-black shadow-xl"
+                        />
+                        {mode === "preview" && !previewIsCurrent ? (
+                          <span className="pointer-events-none absolute top-3 left-3 rounded-full bg-black/75 px-3 py-1.5 text-xs font-medium text-white backdrop-blur-sm">
+                            이전 미리보기 · 수정 내용 미반영
+                          </span>
+                        ) : null}
+                      </div>
                     ) : mode === "preview" && directionSourceVideoUrl ? (
                       <NewsFramePreview
                         mode={compositionPane === "intro" ? "title" : "body"}
@@ -3614,6 +3795,7 @@ export function NewsClipReviewStep({
                               videoRef={sourceVideoRef}
                               src={introVideoUrl}
                               fit={introLayout.introStillFit}
+                              zoom={introMediaZoom}
                               positionX={introLayout.introStillX}
                               positionY={introLayout.introStillY}
                               mediaStyle={introMotionPreviewStyle}
@@ -3675,6 +3857,7 @@ export function NewsClipReviewStep({
                             videoRef={sourceVideoRef}
                             src={introVideoUrl}
                             fit={introLayout.introStillFit}
+                            zoom={introMediaZoom}
                             positionX={introLayout.introStillX}
                             positionY={introLayout.introStillY}
                             mediaStyle={introMotionPreviewStyle}
@@ -3724,6 +3907,9 @@ export function NewsClipReviewStep({
                           ? ` · 자막 ${paneCaptions.length}칸`
                           : ""}
                         {project.subtitleTimingsLocked ? " · 구간 잠김" : ""}
+                        {!previewIsCurrent
+                          ? " · 이전 결과(수정 내용 미반영)"
+                          : ""}
                       </span>
                     ) : (
                       <span>
@@ -3852,9 +4038,10 @@ export function NewsClipReviewStep({
                                 onFocus={() => {
                                   editingTitleRef.current = true
                                 }}
-                                onChange={(event) =>
+                                onChange={(event) => {
+                                  titleReviewDirtyRef.current = true
                                   setTitleLine1Draft(event.currentTarget.value)
-                                }
+                                }}
                                 onBlur={() => {
                                   editingTitleRef.current = false
                                 }}
@@ -3882,9 +4069,10 @@ export function NewsClipReviewStep({
                                 onFocus={() => {
                                   editingTitleRef.current = true
                                 }}
-                                onChange={(event) =>
+                                onChange={(event) => {
+                                  titleReviewDirtyRef.current = true
                                   setTitleLine2Draft(event.currentTarget.value)
-                                }
+                                }}
                                 onBlur={() => {
                                   editingTitleRef.current = false
                                 }}
@@ -4534,6 +4722,7 @@ export function NewsClipReviewStep({
                                 videoRef={sourceVideoRef}
                                 src={introVideoUrl}
                                 fit={introLayout.introStillFit}
+                                zoom={introMediaZoom}
                                 positionX={introLayout.introStillX}
                                 positionY={introLayout.introStillY}
                                 mediaStyle={introMotionPreviewStyle}
@@ -5721,7 +5910,8 @@ export function NewsClipReviewStep({
                                               )
                                             return syncNarrationFromSubtitleEdit(
                                               current,
-                                              subtitles
+                                              subtitles,
+                                              caption.sceneId
                                             )
                                           })
                                           setPendingSubtitleConfirmIds(
@@ -5760,7 +5950,8 @@ export function NewsClipReviewStep({
                                                 )
                                               return syncNarrationFromSubtitleEdit(
                                                 current,
-                                                subtitles
+                                                subtitles,
+                                                caption.sceneId
                                               )
                                             })
                                             setPendingSubtitleConfirmIds(
@@ -5809,7 +6000,8 @@ export function NewsClipReviewStep({
                                               )
                                             return syncNarrationFromSubtitleEdit(
                                               current,
-                                              subtitles
+                                              subtitles,
+                                              caption.sceneId
                                             )
                                           })
                                           setPendingSubtitleConfirmIds(
@@ -5930,7 +6122,8 @@ export function NewsClipReviewStep({
                                         )
                                         return syncNarrationFromSubtitleEdit(
                                           current,
-                                          subtitles
+                                          subtitles,
+                                          caption.sceneId
                                         )
                                       })
                                       setPendingSubtitleConfirmIds(
@@ -6086,6 +6279,18 @@ export function NewsClipReviewStep({
                                 </a>
                               </div>
                             ) : null}
+                            {youtubeReconnectRequired ? (
+                              <div className="flex justify-end">
+                                <Button
+                                  variant="outline"
+                                  onPress={() => {
+                                    window.location.href = youtubeReconnectUrl
+                                  }}
+                                >
+                                  뉴스스토리 YouTube 다시 연결
+                                </Button>
+                              </div>
+                            ) : null}
                           </Card.Content>
                         </Card>
                       </>
@@ -6114,6 +6319,32 @@ export function NewsClipReviewStep({
                         progress={previewProgress}
                       />
                     </Button>
+                    {compositionPane === "body" &&
+                    project.productionMode === "buildup2" ? (
+                      <select
+                        aria-label="본문 배속"
+                        value={sourcePlaybackRate}
+                        onChange={(event) => {
+                          const rate = normalizeSourcePlaybackRate(
+                            event.currentTarget.value
+                          )
+                          setSourcePlaybackChoice({
+                            projectId: project.id,
+                            rate,
+                          })
+                          onProject({ sourcePlaybackRate: rate })
+                        }}
+                        className="h-10 rounded-xl border border-separator bg-background px-3 text-sm outline-none focus:border-foreground/40"
+                      >
+                        {SOURCE_PLAYBACK_RATES.map((rate) => (
+                          <option key={rate} value={rate}>
+                            {rate === 1
+                              ? "원배속"
+                              : `배속 ${rate.toFixed(1)}배`}
+                          </option>
+                        ))}
+                      </select>
+                    ) : null}
                     {compositionPane !== "all" ? (
                       <Button
                         variant="outline"
@@ -6535,6 +6766,7 @@ type PositionedMediaVideoProps = Omit<
 > & {
   videoRef: RefObject<HTMLVideoElement | null>
   fit: NewsMediaFit
+  zoom: number
   positionX: number
   positionY: number
   mediaStyle: CSSProperties
@@ -6544,6 +6776,7 @@ type PositionedMediaVideoProps = Omit<
 function PositionedMediaVideo({
   videoRef,
   fit,
+  zoom,
   positionX,
   positionY,
   mediaStyle,
@@ -6551,34 +6784,22 @@ function PositionedMediaVideo({
   ...videoProps
 }: PositionedMediaVideoProps) {
   const [aspectRatio, setAspectRatio] = useState(16 / 9)
-  const frameRatio = 9 / 16
-  const landscapeRelative = aspectRatio / frameRatio
-  const widthPercent =
-    fit === "contain"
-      ? aspectRatio >= frameRatio
-        ? 100
-        : landscapeRelative * 100
-      : aspectRatio >= frameRatio
-        ? landscapeRelative * 100
-        : 100
-  const heightPercent =
-    fit === "contain"
-      ? aspectRatio >= frameRatio
-        ? (frameRatio / aspectRatio) * 100
-        : 100
-      : aspectRatio >= frameRatio
-        ? 100
-        : (frameRatio / aspectRatio) * 100
+  const placement = newsMediaPlacementPercent({
+    mediaAspectRatio: aspectRatio,
+    fit,
+    zoom,
+    positionX,
+    positionY,
+  })
 
   return (
     <div
       className="absolute"
       style={{
-        left: `${positionX}%`,
-        top: `${positionY}%`,
-        width: `${widthPercent}%`,
-        height: `${heightPercent}%`,
-        transform: `translate(${-positionX}%, ${-positionY}%)`,
+        left: `${placement.leftPercent}%`,
+        top: `${placement.topPercent}%`,
+        width: `${placement.widthPercent}%`,
+        height: `${placement.heightPercent}%`,
       }}
     >
       <video
@@ -6624,11 +6845,10 @@ function BodySourceVideo({
       videoRef={videoRef}
       src={src}
       fit={fit}
+      zoom={bodySourceTransform(zoom, fit)}
       positionX={cropX}
       positionY={cropY}
-      mediaStyle={{
-        transform: `scale(${bodySourceTransform(zoom, fit)})`,
-      }}
+      mediaStyle={{ transform: "scale(1)" }}
       muted
       playsInline
       preload="metadata"
@@ -6677,11 +6897,10 @@ function DirectionBodySourceVideo({
       videoRef={videoRef}
       src={src}
       fit={fit}
+      zoom={bodySourceTransform(zoom, fit)}
       positionX={cropX}
       positionY={cropY}
-      mediaStyle={{
-        transform: `scale(${bodySourceTransform(zoom, fit)})`,
-      }}
+      mediaStyle={{ transform: "scale(1)" }}
       muted
       playsInline
       preload="metadata"
@@ -6757,7 +6976,7 @@ function SceneCropPreview({
 
   const motionPreviewStyle = mediaMotionStyle(
     motion,
-    previewScale,
+    1,
     safeEnd - safeStart
   )
   if (motion !== "none") {
@@ -6787,6 +7006,7 @@ function SceneCropPreview({
             videoRef={videoRef}
             src={sourceUrl}
             fit={resolvedFit}
+            zoom={previewScale}
             positionX={crop.x}
             positionY={crop.y}
             mediaStyle={motionPreviewStyle}
@@ -7068,7 +7288,7 @@ function ratioPercent(value: number) {
 }
 
 function axisPosition(value: number, start: string, end: string) {
-  // 중앙(50) = 0%. 슬라이더 끝(-50 / 150) = 각 방향 200%.
+  // 중앙(50) = 0%. 표시값은 기존 1칸당 2% 감각을 유지한다.
   const offset = Math.round((value - POSITION_SLIDER_CENTER) * 2)
   if (Math.abs(offset) <= 2) return "가운데"
   return offset < 0 ? `${start} ${Math.abs(offset)}%` : `${end} ${offset}%`

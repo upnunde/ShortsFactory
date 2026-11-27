@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto"
+
 import { NextResponse } from "next/server"
 
 import { isPrimarilyKorean } from "@/lib/news-clips/language"
@@ -8,8 +10,10 @@ import { newsChannelId } from "@/lib/server/news-clips/channels"
 import { readNewsClipSettings } from "@/lib/server/news-clips/settings"
 import {
   downloadApprovedSource,
+  readAnglesCache,
   readSource,
   readStoredTranscript,
+  writeAnglesCache,
   writeStoredTranscript,
 } from "@/lib/server/news-clips/source-store"
 import { transcribeWithLocalWhisper } from "@/lib/server/news-clips/whisper"
@@ -28,6 +32,7 @@ export async function POST(request: Request) {
     issueTitle?: unknown
     directSource?: unknown
     focus?: unknown
+    refresh?: unknown
   } | null
   const productionMode =
     body?.productionMode === "buildup2" ? "buildup2" : "report"
@@ -100,17 +105,62 @@ export async function POST(request: Request) {
       { status: 422 }
     )
   }
-  try {
-    if (sourceSelectionMode === "video-summary") {
-      const plan = await extractVideoSummaryPlan(transcript, {
-        sourceId: source.id,
-        sourceTitle: source.title,
+  const cacheKey = createHash("sha256")
+    .update(
+      JSON.stringify({
+        version: "angles-v2-parallel",
+        productionMode,
+        sourceSelectionMode,
+        directSource,
+        issueTitle:
+          typeof body?.issueTitle === "string" ? body.issueTitle.trim() : "",
         focus,
-        // 제목 카드·서두·마무리를 포함한 최종본 약 1분을 기본 목표로 삼는다.
-        // 2분은 강제 상한이 아니라 핵심 내용이 충분히 길 때의 참고 기준이다.
-        targetDurationSeconds: Math.max(20, 60 - settings.titleCardSeconds - 7),
-        maxDurationSeconds: 120,
+        sourceTitle: source.title,
+        titleCardSeconds: settings.titleCardSeconds,
+        transcript: createHash("sha256").update(transcript).digest("hex"),
       })
+    )
+    .digest("hex")
+  if (body?.refresh !== true) {
+    const cached = await readAnglesCache(source.id)
+    if (
+      cached &&
+      typeof cached === "object" &&
+      (cached as { cacheKey?: unknown }).cacheKey === cacheKey &&
+      Array.isArray((cached as { angles?: unknown }).angles) &&
+      Array.isArray((cached as { transcript?: unknown }).transcript)
+    ) {
+      return NextResponse.json({
+        ...(cached as object),
+        sourceChannel: source.channel,
+        sourceTitle: source.title,
+        cached: true,
+      })
+    }
+  }
+  try {
+    // 무음 탐지는 AI 핵심 내용 분석과 서로 독립적이다. 직렬로 기다리지
+    // 않고 함께 시작해 긴 영상에서도 분석 뒤 추가 대기가 생기지 않게 한다.
+    const detectedSilencesPromise = detectAudioSilence(source.localFile).catch(
+      () => []
+    )
+    if (sourceSelectionMode === "video-summary") {
+      const [plan, detectedSilences] = await Promise.all([
+        extractVideoSummaryPlan(transcript, {
+          sourceId: source.id,
+          sourceTitle: source.title,
+          focus,
+          concurrency: 4,
+          // 제목 카드·서두·마무리를 포함한 최종본 약 1분을 기본 목표로 삼는다.
+          // 2분은 강제 상한이 아니라 핵심 내용이 충분히 길 때의 참고 기준이다.
+          targetDurationSeconds: Math.max(
+            20,
+            60 - settings.titleCardSeconds - 7
+          ),
+          maxDurationSeconds: 120,
+        }),
+        detectedSilencesPromise,
+      ])
       const angles = videoSummaryPlanToAngleOptions(plan, parsedTranscript)
       if (angles.length === 0) {
         return NextResponse.json(
@@ -118,42 +168,45 @@ export async function POST(request: Request) {
           { status: 422 }
         )
       }
-      const detectedSilences = await detectAudioSilence(source.localFile).catch(
-        () => []
-      )
-      return NextResponse.json({
+      const result = {
+        cacheKey,
         transcript: parsedTranscript,
         angles,
         sourceOverview: plan.overallSummary,
         detectedSilences,
         sourceChannel: source.channel,
         sourceTitle: source.title,
-      })
+      }
+      await writeAnglesCache(source.id, result)
+      return NextResponse.json({ ...result, cached: false })
     }
-    const angles = await extractNewsAngles(transcript, {
-      productionMode,
-      sourceTitle: source.title,
-      issueTitle:
-        typeof body?.issueTitle === "string" ? body.issueTitle.trim() : "",
-      directSource,
-      focus,
-    })
+    const [angles, detectedSilences] = await Promise.all([
+      extractNewsAngles(transcript, {
+        productionMode,
+        sourceTitle: source.title,
+        issueTitle:
+          typeof body?.issueTitle === "string" ? body.issueTitle.trim() : "",
+        directSource,
+        focus,
+      }),
+      detectedSilencesPromise,
+    ])
     if (angles.length === 0) {
       return NextResponse.json(
         { message: "원본에서 선택할 핵심 내용을 찾지 못했습니다." },
         { status: 422 }
       )
     }
-    const detectedSilences = await detectAudioSilence(source.localFile).catch(
-      () => []
-    )
-    return NextResponse.json({
+    const result = {
+      cacheKey,
       transcript: parsedTranscript,
       angles,
       detectedSilences,
       sourceChannel: source.channel,
       sourceTitle: source.title,
-    })
+    }
+    await writeAnglesCache(source.id, result)
+    return NextResponse.json({ ...result, cached: false })
   } catch {
     return NextResponse.json(
       {

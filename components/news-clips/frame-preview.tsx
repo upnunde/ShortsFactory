@@ -4,6 +4,7 @@ import { useEffect, useState, type ReactNode } from "react"
 import Image from "next/image"
 
 import type { NewsClipSettings } from "@/lib/news-clips/types"
+import { NEWS_MEDIA_CANVAS_COLOR } from "@/lib/news-clips/video-fit"
 
 const NEWS_PREVIEW_PLACEHOLDER = "/news-clips/news-preview-placeholder.png"
 
@@ -120,7 +121,10 @@ export function NewsFramePreview({
   return (
     <div
       className={`relative aspect-[9/16] overflow-hidden rounded-2xl bg-neutral-950 text-white shadow-xl ${className}`}
-      style={{ containerType: "inline-size" }}
+      style={{
+        containerType: "inline-size",
+        backgroundColor: NEWS_MEDIA_CANVAS_COLOR,
+      }}
     >
       {/* 영상은 맨 뒤. 프레임이 노출 영역을 가린다. */}
       {!fullFramePreview && mediaContent ? (

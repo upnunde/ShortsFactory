@@ -9,6 +9,7 @@ import {
   removeTrailingCtaFromLead,
   removeTrailingPartText,
   splitScenesByClipPart,
+  syncReportSubtitleEdit,
   syncSceneNarrationFromSubtitles,
 } from "./clip-parts.ts"
 import { freshNewsClipProject } from "./types.ts"
@@ -203,6 +204,70 @@ test("원본 구간형 자막 수정은 서두·마무리 대본만 같은 문�
   assert.equal(synced[0]?.narration, "수정한 서두")
   assert.equal(synced[1]?.narration, "원본 음성 본문")
   assert.equal(synced[2]?.narration, "이건 어떻게 생각해? 댓글로 남겨줘.")
+})
+
+test("보도형 자막 수정은 해당 장면의 TTS 대본만 함께 저장한다", () => {
+  const lead = {
+    id: "report-lead-1",
+    part: "lead" as const,
+    narration: "기존 서두 문장이야.",
+    visual: "source" as const,
+    sourceStart: 0,
+    sourceEnd: 3,
+  }
+  const body = {
+    id: "report-body-1",
+    part: "body" as const,
+    narration: "건드리면 안 되는 본문이야.",
+    visual: "source" as const,
+    sourceStart: 3,
+    sourceEnd: 7,
+  }
+  const subtitles = [
+    {
+      id: "lead-caption-1",
+      sceneId: lead.id,
+      start: 0,
+      end: 1.5,
+      text: "수정한 서두",
+      emphasis: [],
+      emphasisColor: "yellow" as const,
+      edited: true,
+    },
+    {
+      id: "lead-caption-2",
+      sceneId: lead.id,
+      start: 1.5,
+      end: 3,
+      text: "문장이야.",
+      emphasis: [],
+      emphasisColor: "yellow" as const,
+    },
+    {
+      id: "body-caption-1",
+      sceneId: body.id,
+      start: 3,
+      end: 7,
+      text: "자막은 달라도 본문 장면은 유지해.",
+      emphasis: [],
+      emphasisColor: "yellow" as const,
+    },
+  ]
+
+  const patch = syncReportSubtitleEdit(
+    { reportScenes: [lead, body] },
+    subtitles,
+    lead.id
+  )
+
+  assert.equal(patch.reportScenes[0]?.narration, "수정한 서두 문장이야.")
+  assert.equal(patch.reportScenes[1], body)
+  assert.equal(
+    patch.reportScript,
+    "수정한 서두 문장이야.\n건드리면 안 되는 본문이야."
+  )
+  assert.equal(patch.subtitleTimingsLocked, false)
+  assert.equal(patch.subtitles, subtitles)
 })
 
 test("보도형은 배열 순서가 아니라 명시한 part로 서두와 본문을 나눈다", () => {

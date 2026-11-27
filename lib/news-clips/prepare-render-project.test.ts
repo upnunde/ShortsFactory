@@ -790,6 +790,60 @@ test("기존 보도형 quote 저장본도 풀 TTS 자료화면으로 마이그�
   )
 })
 
+test("보도형 서두와 본문 자막은 파트 전체 줄이 아닌 각 장면 대본에 붙는다", () => {
+  const base = sampleProject()
+  const prepared = prepareRenderProject(
+    {
+      ...base,
+      productionMode: "report" as const,
+      reportScript: "첫 서두야. 둘째 서두야.\n본문이야.",
+      reportScenes: [
+        {
+          id: "report-lead-1",
+          part: "lead" as const,
+          narration: "첫 서두야.",
+          visual: "source" as const,
+          sourceStart: 10,
+          sourceEnd: 13,
+        },
+        {
+          id: "report-lead-2",
+          part: "lead" as const,
+          narration: "둘째 서두야.",
+          visual: "source" as const,
+          sourceStart: 13,
+          sourceEnd: 16,
+        },
+        {
+          id: "report-body-1",
+          part: "body" as const,
+          narration: "본문이야.",
+          visual: "source" as const,
+          sourceStart: 16,
+          sourceEnd: 19,
+        },
+      ],
+      subtitles: [],
+    },
+    defaultNewsClipSettings,
+    { rebuildSubtitles: true }
+  )
+
+  assert.equal(prepared.reason, "")
+  assert.deepEqual(
+    prepared.project.subtitles.map((cue) => ({
+      sceneId: cue.sceneId,
+      text: cue.text.replace(/\n/g, " "),
+    })),
+    [
+      { sceneId: "report-lead-1", text: "첫 서두야." },
+      { sceneId: "report-lead-2", text: "둘째 서두야." },
+      { sceneId: "report-body-1", text: "본문이야." },
+    ]
+  )
+  assert.ok(prepared.project.subtitles.every((cue) => cue.edited !== true))
+})
+
 test("렌더 계약은 quote 구간과 teaser 나레이션을 요구한다", () => {
   assert.equal(renderContractReason(sampleProject()), "")
   assert.equal(

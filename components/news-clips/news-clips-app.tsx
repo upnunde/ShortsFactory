@@ -47,9 +47,11 @@ import {
 } from "@/lib/news-clips/issues"
 import type { NewsHistorySnapshot } from "@/lib/news-clips/history"
 import { issueTokens } from "@/lib/news-clips/discovery"
+import { initializeDirectReportProject } from "@/lib/news-clips/direct-report"
 import { newsRenderSettingsKey } from "@/lib/news-clips/render-key"
 import { sourceCreditInputText } from "@/lib/news-clips/source-credit"
 import { normalizeFinalPlaybackRate } from "@/lib/news-clips/final-playback"
+import { normalizeSourcePlaybackRate } from "@/lib/news-clips/playback"
 import { normalizeNewsMediaMotion } from "@/lib/news-clips/video-fit"
 import {
   fitTitleToLineLayouts,
@@ -151,16 +153,16 @@ export function NewsClipsApp({
   const [ready, setReady] = useState(false)
   const [busy, setBusy] = useState("")
   const [previewProgress, setPreviewProgress] = useState<number | null>(null)
-  const [previewTaskNotice, setPreviewTaskNotice] = useState<{
-    status: "running" | "success" | "error"
-    label: string
-  } | null>(null)
   const [operationProgress, setOperationProgress] =
     useState<NewsOperationProgressMap>({})
   const [note, setNote] = useState("")
   const angleAbortRef = useRef<AbortController | null>(null)
   const previewAbortRef = useRef<AbortController | null>(null)
   const previewJobIdRef = useRef<string | null>(null)
+  const reportVisualAssetsRequestRef = useRef<{
+    key: string
+    promise: ReturnType<typeof attachPublicVisualAssets>
+  } | null>(null)
 
   const updateOperationProgress: UpdateNewsOperationProgress = (
     key,
@@ -882,8 +884,16 @@ export function NewsClipsApp({
     setProject(issueProject)
     setStep("issue")
     const busyBase = `select-issue:${selectedIssue.id}`
+    const videoBusyKey = `${busyBase}:video`
+    const scriptBusyKey = `${busyBase}:script`
+    const downloadJobId = crypto.randomUUID()
     let sourceReady = false
-    setBusy(`${busyBase}:video`)
+    updateOperationProgress(videoBusyKey, downloadJobId, 1)
+    const stopDownloadProgress = startNewsTaskProgressPolling(
+      downloadJobId,
+      (percent) => updateOperationProgress(videoBusyKey, downloadJobId, percent)
+    )
+    setBusy(videoBusyKey)
     setNote("")
     try {
       const isDirect = selectedIssue.directSource === true
@@ -903,7 +913,7 @@ export function NewsClipsApp({
           existing ??
           (await storeAutomaticSource(
             {
-              id: `direct-${Date.now()}`,
+              id: `direct-${selectedIssue.id}`,
               kind: "youtube",
               title: selectedIssue.title,
               channel: selectedIssue.articles[0]?.source || "",
@@ -918,7 +928,8 @@ export function NewsClipsApp({
               requiresUpload: true,
               searchMetrics: null,
             },
-            new AbortController().signal
+            new AbortController().signal,
+            downloadJobId
           ))
         if (!stored.localFile || stored.requiresUpload) {
           throw new Error(
@@ -948,7 +959,8 @@ export function NewsClipsApp({
         const storedSources = await storeAutomaticSourceSet(
           sourceBody.results,
           new AbortController().signal,
-          1
+          1,
+          downloadJobId
         )
         stored = storedSources[0]!
         if (!stored?.localFile || stored.requiresUpload) {
@@ -965,6 +977,9 @@ export function NewsClipsApp({
         })
         supportingCandidates = sourceBody.results
       }
+      updateOperationProgress(videoBusyKey, downloadJobId, 100)
+      stopDownloadProgress()
+      updateOperationProgress(videoBusyKey, downloadJobId, null)
       const sourceProject: NewsClipProject = {
         ...issueProject,
         source: stored,
@@ -985,7 +1000,7 @@ export function NewsClipsApp({
       }
       sourceReady = true
       advanceStep("angles")
-      setBusy(`${busyBase}:script`)
+      setBusy(scriptBusyKey)
       setNote("영상 확인을 마쳤습니다. 핵심 내용을 정리하고 있습니다.")
       await loadAnglesForSource(sourceProject, stored, selectedIssue, isDirect)
     } catch (error) {
@@ -996,6 +1011,8 @@ export function NewsClipsApp({
       )
       if (!sourceReady) setStep("issue")
     } finally {
+      stopDownloadProgress()
+      updateOperationProgress(videoBusyKey, downloadJobId, null)
       setBusy("")
     }
   }
@@ -1030,13 +1047,6 @@ export function NewsClipsApp({
     previewJobIdRef.current = jobId
     let polling = true
     setPreviewProgress(1)
-    setPreviewTaskNotice({
-      status: "running",
-      label:
-        previewPart === "all"
-          ? "전체 초안을 다시 만드는 중"
-          : `${previewPartLabel(previewPart)} 초안을 다시 만드는 중`,
-    })
     setBusy(busyKey)
     if (!silent) {
       setNote(options.note ?? "저해상도 쇼츠 초안을 만드는 중입니다.")
@@ -1092,7 +1102,6 @@ export function NewsClipsApp({
       if (!response.ok || !body.previewUrl) {
         const message = body.message || "저해상도 초안을 만들지 못했습니다."
         setNote(message)
-        setPreviewTaskNotice({ status: "error", label: message })
         return false
       }
       setPreviewProgress(100)
@@ -1161,21 +1170,10 @@ export function NewsClipsApp({
       } else {
         setNote("")
       }
-      setPreviewTaskNotice({
-        status: "success",
-        label:
-          previewPart === "all"
-            ? "전체 초안 다시 만들기 완료"
-            : `${previewPartLabel(previewPart)} 초안 다시 만들기 완료`,
-      })
       return true
     } catch {
       if (controller.signal.aborted) return false
       setNote("저해상도 초안을 만들지 못했습니다.")
-      setPreviewTaskNotice({
-        status: "error",
-        label: "초안을 다시 만들지 못했어.",
-      })
       return false
     } finally {
       options.signal?.removeEventListener("abort", abortFromCaller)
@@ -1205,7 +1203,6 @@ export function NewsClipsApp({
     setPreviewProgress(null)
     setBusy("")
     setNote("미리보기 만들기를 취소했습니다.")
-    setPreviewTaskNotice(null)
   }
 
   async function reselectCandidate(
@@ -1513,7 +1510,83 @@ export function NewsClipsApp({
     leaveSideView()
   }
 
+  async function startReportFromScript() {
+    if (busy !== "" || project.productionMode !== "report") return
+    const hasFoundation = Boolean(
+      project.source?.approved &&
+      !project.source.requiresUpload &&
+      project.candidates.some(
+        (candidate) => candidate.id === project.selectedCandidateId
+      )
+    )
+    if (hasFoundation) {
+      advanceStep("script")
+      leaveSideView()
+      return
+    }
+    if (
+      hasSavableProgress(project) &&
+      !window.confirm("현재 원문 분석 내용을 비우고 대본부터 새로 시작할까요?")
+    ) {
+      return
+    }
+
+    setBusy("direct-report")
+    setNote("대본 작성 화면을 준비하고 있습니다.")
+    try {
+      let source =
+        project.source?.approved && !project.source.requiresUpload
+          ? project.source
+          : null
+      if (!source) {
+        const response = await fetch("/api/news-clips/source", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ preset: "report-script" }),
+        })
+        const body = (await response.json()) as NewsSource & {
+          message?: string
+        }
+        if (!response.ok || !body.id || !body.approved) {
+          throw new Error(
+            body.message || "대본 작성 화면을 준비하지 못했습니다."
+          )
+        }
+        source = body
+      }
+
+      const directProject = initializeDirectReportProject(project, source)
+      setProject(directProject)
+      setTranscriptDraft("")
+      setIssueSearch(normalizeNewsIssueSearchState(null))
+      setSourceSearch(normalizeNewsSourceSearchState(null))
+      setStep("script")
+      setFurthestStep("script")
+      setNote("제목과 대본을 직접 입력해 주세요.")
+      leaveSideView()
+    } catch (error) {
+      setNote(
+        error instanceof Error
+          ? error.message
+          : "대본 작성 화면을 준비하지 못했습니다."
+      )
+    } finally {
+      setBusy("")
+    }
+  }
+
   function openStep(nextStep: NewsClipStep) {
+    if (
+      nextStep === "script" &&
+      project.productionMode === "report" &&
+      (!project.source?.approved ||
+        !project.candidates.some(
+          (candidate) => candidate.id === project.selectedCandidateId
+        ))
+    ) {
+      void startReportFromScript()
+      return
+    }
     if (nextStep === "preview") {
       setProject((current) => balanceProjectSubtitles(current, settings))
     }
@@ -1539,7 +1612,7 @@ export function NewsClipsApp({
     setBusy(progressKey)
     setNote("대본에 맞는 공개 이미지와 관련 영상을 배치하고 있습니다.")
     try {
-      const result = await attachPublicVisualAssets(draft)
+      const result = await requestReportVisualAssets(draft)
       updateOperationProgress(progressKey, runId, 100)
       setProject(result.project)
       setNote(result.message)
@@ -1552,6 +1625,31 @@ export function NewsClipsApp({
       setBusy("")
       updateOperationProgress(progressKey, runId, null)
     }
+  }
+
+  function requestReportVisualAssets(draft: NewsClipProject) {
+    const key = reportVisualAssetsRequestKey(draft)
+    const active = reportVisualAssetsRequestRef.current
+    if (active?.key === key) return active.promise
+
+    const entry = {
+      key,
+      promise: attachPublicVisualAssets(draft),
+    }
+    reportVisualAssetsRequestRef.current = entry
+    // 선행 요청이 실패하면 사용자가 다음을 누를 때는 즉시 재시도한다.
+    void entry.promise.catch(() => {
+      if (reportVisualAssetsRequestRef.current === entry) {
+        reportVisualAssetsRequestRef.current = null
+      }
+    })
+    return entry.promise
+  }
+
+  function prewarmReportVisualAssets(draft: NewsClipProject) {
+    if (draft.productionMode !== "report") return
+    // 대본을 검수하는 동안 공개 자료 검색을 미리 시작해 3→4 대기를 숨긴다.
+    void requestReportVisualAssets(draft).catch(() => undefined)
   }
 
   async function runYoutubeUrl(url: string, focus = "") {
@@ -1631,24 +1729,24 @@ export function NewsClipsApp({
     focus = ""
   ) {
     const selectedIssue = directSourceIssue(source)
-    const controller = new AbortController()
-    let relatedResults: NewsSource[] = []
-    if (project.productionMode === "report" && selectedIssue.searchQuery) {
-      try {
-        const response = await fetch(
-          `/api/news-clips/source?profileId=${encodeURIComponent(activeProfileId)}&query=${encodeURIComponent(selectedIssue.searchQuery)}&topic=${encodeURIComponent(selectedIssue.title)}&keywords=${encodeURIComponent(selectedIssue.keywords.join(","))}`,
-          { signal: controller.signal }
-        )
-        const body = (await response.json()) as { results?: NewsSource[] }
-        if (response.ok && body.results?.length) {
-          relatedResults = body.results.filter(
-            (candidate) => candidate.originalUrl !== source.originalUrl
+    // 관련 자료는 핵심 내용 분석에 필수가 아니므로 동시에 검색한다.
+    // 검색이 느려도 2번 핵심 내용 화면은 먼저 열린다.
+    const relatedResultsPromise =
+      project.productionMode === "report" && selectedIssue.searchQuery
+        ? fetch(
+            `/api/news-clips/source?profileId=${encodeURIComponent(activeProfileId)}&query=${encodeURIComponent(selectedIssue.searchQuery)}&topic=${encodeURIComponent(selectedIssue.title)}&keywords=${encodeURIComponent(selectedIssue.keywords.join(","))}`
           )
-        }
-      } catch {
-        // 직접 지정한 핵심 원본만으로도 제작은 계속할 수 있다.
-      }
-    }
+            .then(async (response) => {
+              const body = (await response.json()) as {
+                results?: NewsSource[]
+              }
+              if (!response.ok || !body.results?.length) return []
+              return body.results.filter(
+                (candidate) => candidate.originalUrl !== source.originalUrl
+              )
+            })
+            .catch(() => [] as NewsSource[])
+        : Promise.resolve([] as NewsSource[])
     const sourceProject: NewsClipProject = {
       ...resetNewsClipProjectProgress(project, selectedIssue),
       source,
@@ -1662,21 +1760,31 @@ export function NewsClipsApp({
     })
     setSourceSearch({
       issueId: selectedIssue.id,
-      results: [source, ...relatedResults],
+      results: [source],
       message: `입력한 ${sourceLabel} 영상을 핵심 원본으로 사용합니다.`,
       youtubeDataMissing: false,
       status: "complete",
     })
     setProject(sourceProject)
     advanceStep("angles")
-    if (relatedResults.length > 0) {
+    void relatedResultsPromise.then((relatedResults) => {
+      if (!relatedResults.length) return
+      setSourceSearch((current) =>
+        current.issueId === selectedIssue.id
+          ? {
+              ...current,
+              results: [source, ...relatedResults],
+              message: `입력한 ${sourceLabel} 영상과 관련 자료를 함께 준비했습니다.`,
+            }
+          : current
+      )
       void loadSupportingSourcesInBackground({
         candidates: relatedResults,
         primarySource: source,
         issueId: selectedIssue.id,
         maximum: 2,
       })
-    }
+    })
     setBusy(sourceLabel === "파일" ? "file-source:script" : "url-source:script")
     setNote("영상 확인을 마쳤습니다. 핵심 내용을 정리하고 있습니다.")
     await loadAnglesForSource(
@@ -1756,7 +1864,8 @@ export function NewsClipsApp({
         project.source,
         project.selectedIssue,
         project.selectedIssue?.directSource === true,
-        focus
+        focus,
+        true
       )
     } catch (error) {
       setNote(
@@ -1774,7 +1883,8 @@ export function NewsClipsApp({
     source: NewsSource,
     selectedIssue: RecommendedNewsIssue | null,
     directSource: boolean,
-    focus = ""
+    focus = "",
+    refresh = false
   ) {
     const response = await fetch("/api/news-clips/angles", {
       method: "POST",
@@ -1787,6 +1897,7 @@ export function NewsClipsApp({
         issueTitle: selectedIssue?.title ?? "",
         directSource,
         focus,
+        ...(refresh ? { refresh: true } : {}),
       }),
     })
     const body = (await response.json()) as {
@@ -1920,6 +2031,7 @@ export function NewsClipsApp({
         subtitleTimingsLocked: false,
       }
       setProject(nextProject)
+      prewarmReportVisualAssets(nextProject)
       updateOperationProgress(progressKey, runId, 100)
       if (signal.aborted) return
       advanceStep("script")
@@ -2169,6 +2281,7 @@ export function NewsClipsApp({
             progress={operationProgressPercent(operationProgress, busy)}
             historySave={historySaveProps}
             onNewProject={newProject}
+            onStartReportScript={() => void startReportFromScript()}
             onYoutubeUrl={(url, focus) => void runYoutubeUrl(url, focus)}
             onVideoFile={(file, focus) => void runVideoFile(file, focus)}
             onTranscript={setTranscriptDraft}
@@ -2223,6 +2336,7 @@ export function NewsClipsApp({
             mode={step as Exclude<NewsClipStep, "issue" | "source" | "angles">}
             project={project}
             settings={settings}
+            expectedYoutubeChannelId={profile.youtubeChannelId}
             note={note}
             busy={busy}
             previewProgress={previewProgress}
@@ -2264,18 +2378,6 @@ function newsSettingsTab(value: string | null) {
     value === "accounts"
     ? value
     : "search"
-}
-
-function previewPartLabel(part: Exclude<NewsPreviewPart, "all">) {
-  return part === "intro"
-    ? "인트로"
-    : part === "hook"
-      ? "핵심 훅"
-      : part === "lead"
-        ? "서두"
-        : part === "body"
-          ? "본문"
-          : "마무리"
 }
 
 function directSourceIssue(source: NewsSource): RecommendedNewsIssue {
@@ -2447,7 +2549,11 @@ async function attachPublicVisualAssets(
   }
 }
 
-async function storeAutomaticSource(source: NewsSource, signal: AbortSignal) {
+async function storeAutomaticSource(
+  source: NewsSource,
+  signal: AbortSignal,
+  jobId?: string
+) {
   const response = await fetch("/api/news-clips/source", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -2462,6 +2568,7 @@ async function storeAutomaticSource(source: NewsSource, signal: AbortSignal) {
       viewCount: source.viewCount,
       commentCount: source.commentCount,
       searchMetrics: source.searchMetrics,
+      ...(jobId ? { jobId } : {}),
     }),
     signal,
   })
@@ -2479,31 +2586,92 @@ async function storeAutomaticSource(source: NewsSource, signal: AbortSignal) {
 async function storeAutomaticSourceSet(
   candidates: NewsSource[],
   signal: AbortSignal,
-  maxCount: number
+  maxCount: number,
+  jobId?: string
 ) {
   const stored: NewsSource[] = []
   const seenUrls = new Set<string>()
   const targetCount = Math.max(1, maxCount)
-
-  for (const candidate of candidates) {
-    if (signal.aborted) throw new DOMException("Aborted", "AbortError")
+  const uniqueCandidates = candidates.filter((candidate) => {
     const sourceKey = candidate.originalUrl.trim() || candidate.id
-    if (!sourceKey || seenUrls.has(sourceKey)) continue
+    if (!sourceKey || seenUrls.has(sourceKey)) return false
     seenUrls.add(sourceKey)
-    try {
-      const source = await storeAutomaticSource(candidate, signal)
-      if (!source.localFile || source.requiresUpload) continue
-      stored.push(source)
-      if (stored.length >= targetCount) break
-    } catch (error) {
-      if (error instanceof DOMException && error.name === "AbortError") {
-        throw error
+    return true
+  })
+  const concurrency = 2
+
+  for (
+    let offset = 0;
+    offset < uniqueCandidates.length;
+    offset += concurrency
+  ) {
+    if (signal.aborted) throw new DOMException("Aborted", "AbortError")
+    const batch = uniqueCandidates.slice(offset, offset + concurrency)
+    const controllers = batch.map(() => new AbortController())
+    const abortBatch = () => {
+      for (const controller of controllers) controller.abort()
+    }
+    signal.addEventListener("abort", abortBatch, { once: true })
+    const pending = batch.map(async (candidate, batchIndex) => {
+      try {
+        // 진행률은 가장 우선인 후보만 보고하고, 나머지는 동시 준비한다.
+        const source = await storeAutomaticSource(
+          candidate,
+          controllers[batchIndex]!.signal,
+          offset === 0 && batchIndex === 0 ? jobId : undefined
+        )
+        return source.localFile && !source.requiresUpload ? source : null
+      } catch (error) {
+        if (signal.aborted) throw error
+        return null
       }
-      // 일부 후보를 저장하지 못해도 다음 관련 후보로 계속 시도한다.
+    })
+    try {
+      // 하나만 필요한 경우 1순위가 성공하면 2순위를 기다리지 않는다.
+      if (targetCount - stored.length === 1) {
+        const first = await pending[0]
+        if (first) {
+          for (const controller of controllers.slice(1)) controller.abort()
+          return [...stored, first]
+        }
+      }
+      const results = await Promise.all(pending)
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError")
+      // Promise 완료 순서와 무관하게 검색 관련도 순서를 유지한다.
+      for (const source of results) {
+        if (!source) continue
+        stored.push(source)
+        if (stored.length >= targetCount) {
+          abortBatch()
+          return stored
+        }
+      }
+    } finally {
+      signal.removeEventListener("abort", abortBatch)
     }
   }
 
   return stored
+}
+
+function reportVisualAssetsRequestKey(project: NewsClipProject) {
+  return JSON.stringify({
+    id: project.id,
+    revision: project.editorialRevision,
+    productionMode: project.productionMode,
+    issueTitle: project.selectedIssue?.title ?? "",
+    issueKeywords: project.selectedIssue?.keywords ?? [],
+    sourceIds: [project.source, ...project.supportingSources]
+      .filter((source): source is NewsSource => Boolean(source))
+      .map((source) => source.id),
+    scenes: project.reportScenes.map((scene) => ({
+      id: scene.id,
+      narration: scene.narration,
+      sourceId: scene.sourceId,
+      visual: scene.visual,
+      visualMode: scene.visualMode,
+    })),
+  })
 }
 
 function balanceProjectSubtitles(
@@ -3143,6 +3311,7 @@ function normalizeSavedNewsProject(
     titleCardDurationSeconds: Number.isFinite(saved.titleCardDurationSeconds)
       ? saved.titleCardDurationSeconds
       : 0,
+    sourcePlaybackRate: normalizeSourcePlaybackRate(saved.sourcePlaybackRate),
     finalPlaybackRate: normalizeFinalPlaybackRate(saved.finalPlaybackRate),
     disabledParts: Array.isArray(saved.disabledParts)
       ? saved.disabledParts.filter(

@@ -1,4 +1,4 @@
-import { isEndCtaScene } from "./report.ts"
+import { isEndCtaScene, reportScriptFromScenes } from "./report.ts"
 import { isBuildupHookScene } from "./caption-hook.ts"
 import type {
   NewsClipProject,
@@ -144,7 +144,8 @@ export function splitScenesByClipPart(
 export function syncSceneNarrationFromSubtitles(
   scenes: NewsReportScene[],
   cues: SubtitleCue[],
-  productionMode: NewsClipProductionMode
+  productionMode: NewsClipProductionMode,
+  affectedSceneIds?: ReadonlySet<string>
 ) {
   const cuesByScene = new Map<string, SubtitleCue[]>()
   for (const cue of cues) {
@@ -155,6 +156,7 @@ export function syncSceneNarrationFromSubtitles(
   }
 
   return scenes.map((scene) => {
+    if (affectedSceneIds && !affectedSceneIds.has(scene.id)) return scene
     const part = reportScenePart(scene, productionMode)
     if (productionMode === "buildup2" && (part === "hook" || part === "body")) {
       return scene
@@ -168,6 +170,30 @@ export function syncSceneNarrationFromSubtitles(
       .join(" ")
     return narration ? { ...scene, narration } : scene
   })
+}
+
+/**
+ * 보도형 4번에서 고친 자막은 화면 문구이자 TTS 대본의 정본이다.
+ * 수정한 자막이 속한 장면만 나레이션을 바꾸고 전체 대본을 다시 맞춘다.
+ * 음성이 달라지므로 기존 자막 시간 잠금은 반드시 해제한다.
+ */
+export function syncReportSubtitleEdit(
+  project: Pick<NewsClipProject, "reportScenes">,
+  subtitles: SubtitleCue[],
+  affectedSceneId?: string
+) {
+  const reportScenes = syncSceneNarrationFromSubtitles(
+    project.reportScenes,
+    subtitles,
+    "report",
+    affectedSceneId ? new Set([affectedSceneId]) : undefined
+  )
+  return {
+    subtitles,
+    reportScenes,
+    reportScript: reportScriptFromScenes(reportScenes),
+    subtitleTimingsLocked: false,
+  }
 }
 
 export function isLeadSceneId(

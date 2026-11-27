@@ -75,6 +75,66 @@ test("보도 대본의 모든 문장을 자료 화면으로 기본 배치한다"
   assert.ok(scenes[1].sourceEnd <= 30)
 })
 
+test("보도형 구간별 저장은 문장 수가 바뀌어도 서두·본문 경계를 유지한다", () => {
+  const leadPreferred: NewsReportScene[] = [
+    {
+      id: "report-lead-1",
+      narration: "기존 서두",
+      part: "lead",
+      visual: "source",
+      sourceId: "source-1",
+      sourceStart: 10,
+      sourceEnd: 15,
+      crop: { x: 42, y: 48, zoom: 1.1, faceTracking: false },
+    },
+  ]
+  const lead = buildReportScenes(
+    "새 서두 첫 문장이야. 새 서두 둘째 문장이야.",
+    transcript,
+    10,
+    30,
+    leadPreferred,
+    "source-1",
+    { forcedPart: "lead" }
+  )
+  const body = buildReportScenes(
+    "마침표 없는 본문",
+    transcript,
+    10,
+    30,
+    [
+      {
+        id: "report-body-1",
+        narration: "기존 본문",
+        part: "body",
+        visual: "source",
+        sourceId: "source-1",
+        sourceStart: 20,
+        sourceEnd: 25,
+      },
+    ],
+    "source-1",
+    { forcedPart: "body" }
+  )
+
+  assert.deepEqual(
+    lead.map((scene) => scene.part),
+    ["lead", "lead"]
+  )
+  assert.deepEqual(
+    body.map((scene) => scene.part),
+    ["body"]
+  )
+  assert.equal(lead[0]?.id, "report-lead-1")
+  assert.notEqual(lead[1]?.id, lead[0]?.id)
+  assert.deepEqual(lead[0]?.crop, leadPreferred[0]?.crop)
+  assert.equal(
+    lead.map((scene) => scene.narration).join(" "),
+    "새 서두 첫 문장이야. 새 서두 둘째 문장이야."
+  )
+  assert.equal(body[0]?.narration, "마침표 없는 본문")
+})
+
 test("보도 대본은 장면 narration에서 한 방향으로 복원한다", () => {
   const scenes = buildReportScenes(
     "첫 문장입니다. 두 번째 문장입니다.",

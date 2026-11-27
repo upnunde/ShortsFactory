@@ -347,14 +347,19 @@ export function estimateReportDuration(script: string, ratePercent = -4) {
 
 export function estimateReportScenesDuration(
   scenes: NewsReportScene[],
-  ratePercent = -4
+  ratePercent = -4,
+  sourcePlaybackRate?: number
 ) {
   return round(
     scenes.reduce(
       (total, scene) =>
         total +
         (reportSceneAudioMode(scene) === "original"
-          ? quoteOutputDurationSeconds(scene.sourceStart, scene.sourceEnd)
+          ? quoteOutputDurationSeconds(
+              scene.sourceStart,
+              scene.sourceEnd,
+              sourcePlaybackRate
+            )
           : estimateReportDuration(scene.narration, ratePercent)),
       0
     )
@@ -855,9 +860,24 @@ export function buildReportScenes(
   sourceStart: number,
   sourceEnd: number,
   preferred?: NewsReportScene[],
-  defaultSourceId = ""
+  defaultSourceId = "",
+  options: { forcedPart?: "lead" | "body" } = {}
 ): NewsReportScene[] {
   const seenNarration = new Set<string>()
+  const reservedIds = new Set(
+    preferred?.map((scene) => scene.id).filter(Boolean) ?? []
+  )
+  let generatedId = 1
+  const nextPartId = (part: "lead" | "body") => {
+    let id = `report-${part}-${generatedId}`
+    while (reservedIds.has(id)) {
+      generatedId += 1
+      id = `report-${part}-${generatedId}`
+    }
+    reservedIds.add(id)
+    generatedId += 1
+    return id
+  }
   const sentences = splitReportSentences(script).filter((sentence) => {
     const key = reportNarrationKey(sentence)
     if (!key || seenNarration.has(key)) return false
@@ -868,11 +888,12 @@ export function buildReportScenes(
   return sentences.map((narration, index) => {
     const saved = preferred?.[index]
     const part =
-      saved?.part === "lead" || saved?.part === "body"
+      options.forcedPart ??
+      (saved?.part === "lead" || saved?.part === "body"
         ? saved.part
         : index === 0
           ? "lead"
-          : "body"
+          : "body")
     const segment = bestSourceSegment(
       narration,
       transcript,
@@ -903,7 +924,11 @@ export function buildReportScenes(
     return {
       id:
         saved?.id ||
-        (part === "lead" ? "report-lead-1" : `report-body-${index}`),
+        (options.forcedPart
+          ? nextPartId(options.forcedPart)
+          : part === "lead"
+            ? "report-lead-1"
+            : `report-body-${index}`),
       narration,
       part,
       // 보도형은 항상 TTS가 기준 음성이고 원본은 무음 자료화면으로만 쓴다.
@@ -931,14 +956,20 @@ export function reportSubtitles(
   options: {
     maxCaptionCharacters?: number
     preferredCaptionCharacters?: number
+    sourcePlaybackRate?: number
   } = {}
 ) {
+  const sourcePlaybackRate = options.sourcePlaybackRate
   const sceneWeights = scenes.map((scene, index) =>
     Math.max(
       0.5,
       durations?.[index] ??
         (reportSceneAudioMode(scene) === "original"
-          ? quoteOutputDurationSeconds(scene.sourceStart, scene.sourceEnd)
+          ? quoteOutputDurationSeconds(
+              scene.sourceStart,
+              scene.sourceEnd,
+              sourcePlaybackRate
+            )
           : estimateReportDuration(scene.narration))
     )
   )
@@ -956,8 +987,8 @@ export function reportSubtitles(
       const alignment = quoteTranscriptAlignment(scene, transcript).map(
         (item) => ({
           ...item,
-          start: scaleQuoteTimelineSeconds(item.start),
-          end: scaleQuoteTimelineSeconds(item.end),
+          start: scaleQuoteTimelineSeconds(item.start, sourcePlaybackRate),
+          end: scaleQuoteTimelineSeconds(item.end, sourcePlaybackRate),
         })
       )
       const quoteCues = subtitleCuesFromSpeechAlignment(

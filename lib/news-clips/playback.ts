@@ -1,6 +1,18 @@
 /** 원본 영상(자료·직접 발언) 재생 배속. 1 = 원배속(배속 없음). */
 export const NEWS_SOURCE_PLAYBACK_RATE = 1
 
+/** 구간형·요약형 본문에서 고를 수 있는 원본 배속. */
+export const SOURCE_PLAYBACK_RATES = [1, 1.1, 1.2, 1.3, 1.4, 1.5] as const
+export type SourcePlaybackRate = (typeof SOURCE_PLAYBACK_RATES)[number]
+
+export function normalizeSourcePlaybackRate(value: unknown): SourcePlaybackRate {
+  return (
+    SOURCE_PLAYBACK_RATES.find(
+      (rate) => Math.abs(rate - Number(value)) < 0.001
+    ) ?? NEWS_SOURCE_PLAYBACK_RATE
+  )
+}
+
 export function sourceVideoSetpts(rate = NEWS_SOURCE_PLAYBACK_RATE) {
   const safe = clampPlaybackRate(rate)
   if (Math.abs(safe - 1) < 0.001) return "setpts=PTS-STARTPTS"

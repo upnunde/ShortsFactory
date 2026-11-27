@@ -6,7 +6,10 @@ import { newsRenderSettingsKey } from "@/lib/news-clips/render-key"
 import { isPrimarilyKorean } from "@/lib/news-clips/language"
 import { scoreSourceRelevance } from "@/lib/news-clips/source-relevance"
 import { normalizeSourceAssemblyRanges } from "@/lib/news-clips/source-assembly"
-import { analyzeNewsTranscript } from "@/lib/server/news-clips/analyze"
+import {
+  analyzeNewsTranscript,
+  selectNewsTranscriptRange,
+} from "@/lib/server/news-clips/analyze"
 import {
   parseTranscript,
   normalizeKoreanRecognitionText,
@@ -294,8 +297,8 @@ export async function POST(request: Request) {
   }
   await progress(38, "관련성 확인 완료")
   try {
-    await progress(42, "보조 자료 확인 중")
-    const supportingSources = await Promise.all(
+    await progress(42, "자료와 음성 구간을 함께 확인 중")
+    const supportingSourcesPromise = Promise.all(
       supportingSourceIds.map(async (supportingSourceId) => {
         let supporting = await readSource(supportingSourceId)
         if (!supporting?.approved) return null
@@ -347,19 +350,40 @@ export async function POST(request: Request) {
         }
       })
     )
-    await progress(52, "보조 자료 확인 완료")
     const cachedSilences =
       cached &&
       typeof cached === "object" &&
       Array.isArray((cached as { detectedSilences?: unknown }).detectedSilences)
         ? (cached as { detectedSilences: RemovedRange[] }).detectedSilences
         : null
-    const detectedSilences = cachedSilences
-      ? cachedSilences
+    const detectedSilencesPromise = cachedSilences
+      ? Promise.resolve(cachedSilences)
       : source.localFile
-        ? await detectAudioSilence(source.localFile).catch(() => [])
-        : []
-    await progress(60, "음성 구간 확인 완료")
+        ? detectAudioSilence(source.localFile).catch(() => [])
+        : Promise.resolve([] as RemovedRange[])
+    const lockedRefinementPromise =
+      source.localFile &&
+      !pasted &&
+      lockedAngleRange &&
+      lockedAngleRanges.length <= 1
+        ? refineTranscriptRange({
+            transcript,
+            localFile: source.localFile,
+            sourceId: source.id,
+            range: lockedAngleRange,
+            signal: request.signal,
+            onRetry: () => progress(58, "의심 구간 재확인 중"),
+          })
+        : Promise.resolve(null)
+    // 보조 원본 전사, 무음 탐지, 선택 구간 정밀 전사는 서로 독립적이다.
+    // 세 작업을 직렬 실행하지 않아 긴 원본일수록 대기 시간이 겹쳐진다.
+    const [supportingSources, detectedSilences, lockedRefinement] =
+      await Promise.all([
+        supportingSourcesPromise,
+        detectedSilencesPromise,
+        lockedRefinementPromise,
+      ])
+    await progress(66, "자료와 음성 구간 확인 완료")
     const previousTitle =
       typeof body?.previousTitle === "string" ? body.previousTitle.trim() : ""
     const previousTitles = Array.isArray(body?.previousTitles)
@@ -409,109 +433,44 @@ export async function POST(request: Request) {
       | "unavailable" = "not-attempted"
     let transcriptNeedsReview = false
     let transcriptQualityReasons: string[] = []
-    await progress(66, "선택 구간 음성 확인 중")
-    if (source.localFile && !pasted && lockedAngleRanges.length <= 1) {
-      if (
-        refinedRange &&
-        transcriptRangeHasReliableWords(
-          parseTranscript(transcript),
-          refinedRange
+    let refinement = lockedRefinement
+    if (
+      !refinement &&
+      source.localFile &&
+      !pasted &&
+      lockedAngleRanges.length <= 1
+    ) {
+      // 직접 대본 진입처럼 선택 구간이 없는 예외 흐름은 가벼운 로컬 분석으로
+      // 범위만 정한 뒤 한 번 정밀 전사한다. Claude 대본 생성은 아래 한 번뿐이다.
+      if (!refinedRange) {
+        refinedRange = selectNewsTranscriptRange(
+          transcript,
+          settings,
+          issueContext,
+          productionMode,
+          detectedSilences
         )
-      ) {
-        transcriptRefinementStatus = "baseline-reused"
-        await progress(76, "기존 단어 타임코드 확인 완료")
-      } else {
-        try {
-          if (!refinedRange) {
-            const preliminary = await analyzeNewsTranscript(
-              transcript,
-              settings,
-              false,
-              analysisContext,
-              productionMode,
-              detectedSilences
-            )
-            refinedRange = {
-              start: preliminary.selectedCandidate.sourceStart,
-              end: preliminary.selectedCandidate.sourceEnd,
-            }
-          }
-          const rangeToRefine = refinedRange
-          const baselineSegments = parseTranscript(transcript)
-          const precedingBaseline = baselineSegments.filter(
-            (segment) => segment.end <= rangeToRefine.start + 0.1
-          )
-          const normalizeRecognition = (timedText: string) =>
-            parseTranscript(timedText).map((segment) =>
-              updateTranscriptSegmentText(
-                segment,
-                normalizeKoreanRecognitionText(segment.text)
-              )
-            )
-          const selectReplacement = (candidate: typeof baselineSegments) =>
-            selectTranscriptRangeReplacement({
-              candidate,
-              baseline: baselineSegments,
-              preceding: precedingBaseline,
-              range: rangeToRefine,
-            })
-
-          const refinedTimedText = await transcribeRangeWithLocalWhisper(
-            source.localFile,
-            source.id,
-            rangeToRefine,
-            "",
-            { signal: request.signal }
-          )
-          const refinedSegments = normalizeRecognition(refinedTimedText)
-          let replacement = selectReplacement(refinedSegments)
-          transcriptRefinementStatus = "accepted"
-
-          if (!replacement.accepted) {
-            const initialReasons = replacement.assessment.reasons
-            await progress(72, "의심 구간 재확인 중")
-            const retryTimedText = await transcribeRangeWithLocalWhisper(
-              source.localFile,
-              source.id,
-              rangeToRefine,
-              "",
-              {
-                paddingSeconds: 7,
-                signal: request.signal,
-                timeoutMs: 60_000,
-              }
-            )
-            const retrySegments = normalizeRecognition(retryTimedText)
-            replacement = selectReplacement(retrySegments)
-            if (replacement.accepted) {
-              transcriptRefinementStatus = "retry-accepted"
-            } else {
-              transcriptRefinementStatus = "baseline-retained"
-              transcriptNeedsReview = true
-              transcriptQualityReasons = [
-                ...new Set([
-                  ...initialReasons,
-                  ...replacement.assessment.reasons,
-                ]),
-              ]
-            }
-          }
-
-          // 구간 전사가 낮은 신뢰도·앞 문장 재생성·반복 환각으로 의심되면
-          // YouTube 자막을 정답으로 간주하지는 않되, 검증되지 않은 결과로
-          // 덮어쓰지 않고 기존 기준 전사를 그대로 유지한다.
-          if (replacement.accepted) {
-            transcriptForAnalysis = serializeTranscript(replacement.transcript)
-          }
-        } catch {
-          if (request.signal.aborted) throw new Error("analysis-cancelled")
-          // 로컬 2차 전사가 불가능하면 기존 자막으로 계속 진행한다.
-          transcriptRefinementStatus = "unavailable"
-          transcriptNeedsReview = true
-          transcriptQualityReasons = ["range-transcription-unavailable"]
-          await progress(76, "기존 자막으로 계속 진행 중")
-        }
       }
+      refinement = await refineTranscriptRange({
+        transcript,
+        localFile: source.localFile,
+        sourceId: source.id,
+        range: refinedRange,
+        signal: request.signal,
+        onRetry: () => progress(72, "의심 구간 재확인 중"),
+      })
+    }
+    if (refinement) {
+      transcriptForAnalysis = refinement.transcript
+      transcriptRefinementStatus = refinement.status
+      transcriptNeedsReview = refinement.needsReview
+      transcriptQualityReasons = refinement.qualityReasons
+      await progress(
+        76,
+        refinement.status === "unavailable"
+          ? "기존 자막으로 계속 진행 중"
+          : "선택 구간 음성 확인 완료"
+      )
     }
     await progress(80, "대본 작성 중")
     const analysis = await analyzeNewsTranscript(
@@ -589,4 +548,116 @@ function transcriptRangeHasReliableWords(
       words.length >=
       0.7
   )
+}
+
+type TranscriptRefinementStatus =
+  | "baseline-reused"
+  | "accepted"
+  | "retry-accepted"
+  | "baseline-retained"
+  | "unavailable"
+
+async function refineTranscriptRange(input: {
+  transcript: string
+  localFile: string
+  sourceId: string
+  range: { start: number; end: number }
+  signal: AbortSignal
+  onRetry?: () => void | Promise<void>
+}): Promise<{
+  transcript: string
+  status: TranscriptRefinementStatus
+  needsReview: boolean
+  qualityReasons: string[]
+}> {
+  const baselineSegments = parseTranscript(input.transcript)
+  if (transcriptRangeHasReliableWords(baselineSegments, input.range)) {
+    return {
+      transcript: input.transcript,
+      status: "baseline-reused",
+      needsReview: false,
+      qualityReasons: [],
+    }
+  }
+  try {
+    const precedingBaseline = baselineSegments.filter(
+      (segment) => segment.end <= input.range.start + 0.1
+    )
+    const normalizeRecognition = (timedText: string) =>
+      parseTranscript(timedText).map((segment) =>
+        updateTranscriptSegmentText(
+          segment,
+          normalizeKoreanRecognitionText(segment.text)
+        )
+      )
+    const selectReplacement = (candidate: typeof baselineSegments) =>
+      selectTranscriptRangeReplacement({
+        candidate,
+        baseline: baselineSegments,
+        preceding: precedingBaseline,
+        range: input.range,
+      })
+
+    const refinedTimedText = await transcribeRangeWithLocalWhisper(
+      input.localFile,
+      input.sourceId,
+      input.range,
+      "",
+      { signal: input.signal }
+    )
+    let replacement = selectReplacement(normalizeRecognition(refinedTimedText))
+    let status: TranscriptRefinementStatus = "accepted"
+    let needsReview = false
+    let qualityReasons: string[] = []
+
+    if (!replacement.accepted) {
+      const initialReasons = replacement.assessment.reasons
+      await input.onRetry?.()
+      const retryTimedText = await transcribeRangeWithLocalWhisper(
+        input.localFile,
+        input.sourceId,
+        input.range,
+        "",
+        {
+          paddingSeconds: 7,
+          signal: input.signal,
+          timeoutMs: 60_000,
+        }
+      )
+      replacement = selectReplacement(normalizeRecognition(retryTimedText))
+      if (replacement.accepted) {
+        status = "retry-accepted"
+      } else {
+        status = "baseline-retained"
+        needsReview = true
+        qualityReasons = [
+          ...new Set([...initialReasons, ...replacement.assessment.reasons]),
+        ]
+      }
+    }
+
+    return {
+      // 낮은 신뢰도·앞 문장 재생성·반복 환각이 의심되면 기존 기준
+      // 전사를 유지하고, 검증된 정밀 전사만 선택 구간에 합친다.
+      transcript: replacement.accepted
+        ? serializeTranscript(replacement.transcript)
+        : input.transcript,
+      status,
+      needsReview,
+      qualityReasons,
+    }
+  } catch (error) {
+    if (
+      input.signal.aborted ||
+      (error instanceof Error && error.message === "whisper-aborted")
+    ) {
+      throw error
+    }
+    return {
+      transcript: input.transcript,
+      status: "unavailable",
+      needsReview: true,
+      qualityReasons: ["range-transcription-unavailable"],
+    }
+  }
 }

@@ -4,6 +4,7 @@ import path from "node:path"
 
 import {
   NEWS_SOURCE_PLAYBACK_RATE,
+  normalizeSourcePlaybackRate,
   sourceAudioTempo,
   sourceVideoSetpts,
 } from "@/lib/news-clips/playback"
@@ -17,7 +18,7 @@ export type QuoteTightenResult = {
 }
 
 /**
- * 직접 발언 구간을 원배속으로 자른다.
+ * 직접 발언 구간을 자른 뒤 선택한 배속을 적용한다.
  * 무음 점프컷은 자막 타임코드와 비선형으로 어긋나서 쓰지 않는다.
  */
 export async function tightenQuoteSegment(input: {
@@ -27,9 +28,13 @@ export async function tightenQuoteSegment(input: {
   folder: string
   key: string
   marginSeconds?: number
+  playbackRate?: number
 }): Promise<QuoteTightenResult> {
   const start = Math.max(0, input.start)
   const duration = Math.max(0.1, input.end - start)
+  const playbackRate = normalizeSourcePlaybackRate(
+    input.playbackRate ?? NEWS_SOURCE_PLAYBACK_RATE
+  )
   await mkdir(input.folder, { recursive: true })
   const rawPath = path.join(input.folder, `quote-raw-${input.key}.mp4`)
   const videoPath = path.join(input.folder, `quote-av-${input.key}.mp4`)
@@ -46,7 +51,7 @@ export async function tightenQuoteSegment(input: {
   }
 
   await extractSegment(input.source, start, duration, rawPath)
-  await applySourcePlaybackRate(rawPath, spedPath)
+  await applySourcePlaybackRate(rawPath, spedPath, playbackRate)
   await extractAudio(spedPath, audioPath)
   await safeUnlink(rawPath)
   await safeUnlink(videoPath)
@@ -109,8 +114,12 @@ async function extractAudio(video: string, output: string) {
   ])
 }
 
-async function applySourcePlaybackRate(input: string, output: string) {
-  const rate = sourceAudioTempo(NEWS_SOURCE_PLAYBACK_RATE)
+async function applySourcePlaybackRate(
+  input: string,
+  output: string,
+  playbackRate = NEWS_SOURCE_PLAYBACK_RATE
+) {
+  const rate = sourceAudioTempo(playbackRate)
   if (Math.abs(rate - 1) < 0.001) {
     await run(ffmpegBin(), ["-y", "-i", input, "-c", "copy", output])
     return

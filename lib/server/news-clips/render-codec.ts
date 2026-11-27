@@ -18,7 +18,7 @@ export function newsRenderDimensions(
 ): NewsRenderDimensions {
   return mode === "preview"
     ? { width: 360, height: 640, scale: 360 / 1080, preset: "ultrafast" }
-    : { width: 720, height: 1280, scale: 720 / 1080, preset: "medium" }
+    : { width: 720, height: 1280, scale: 720 / 1080, preset: "veryfast" }
 }
 
 export function newsVideoEncodeArgs(dimensions: NewsRenderDimensions) {

@@ -369,6 +369,8 @@ export type NewsClipProject = {
   introMotion: NewsMediaMotion
   titleCardDurationSeconds: number
   outputDurationSeconds: number
+  /** 구간형·요약형 본문(원본 음성) 재생 배속. 보도형은 쓰지 않는다. */
+  sourcePlaybackRate: number
   finalPlaybackRate: number
   renderSignature: string
   outputUrl: string
@@ -570,6 +572,7 @@ export function freshNewsClipProject(profileId: string): NewsClipProject {
     introMotion: "zoom-in",
     titleCardDurationSeconds: 0,
     outputDurationSeconds: 0,
+    sourcePlaybackRate: 1,
     finalPlaybackRate: 1.1,
     renderSignature: "",
     outputUrl: "",

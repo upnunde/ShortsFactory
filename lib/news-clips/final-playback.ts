@@ -1,12 +1,14 @@
 import type { SubtitleCue } from "./types.ts"
 
-export const FINAL_PLAYBACK_RATES = [1.1, 1.2, 1.3, 1.4, 1.5] as const
+export const FINAL_PLAYBACK_RATES = [1, 1.1, 1.2, 1.3, 1.4, 1.5] as const
 export type FinalPlaybackRate = (typeof FINAL_PLAYBACK_RATES)[number]
 
 export function normalizeFinalPlaybackRate(value: unknown): FinalPlaybackRate {
-  return FINAL_PLAYBACK_RATES.find(
-    (rate) => Math.abs(rate - Number(value)) < 0.001
-  ) ?? 1.1
+  return (
+    FINAL_PLAYBACK_RATES.find(
+      (rate) => Math.abs(rate - Number(value)) < 0.001
+    ) ?? 1
+  )
 }
 
 export function finalPlaybackDuration(seconds: number, rate: number) {

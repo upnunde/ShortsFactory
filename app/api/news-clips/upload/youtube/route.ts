@@ -46,6 +46,6 @@ export async function POST(request: Request) {
             : code === "youtube-refresh-failed"
               ? "YouTube 로그인이 만료되었습니다. 다시 연결해 주세요."
               : "YouTube에 업로드하지 못했습니다."
-    return NextResponse.json({ message }, { status: 502 })
+    return NextResponse.json({ message, code }, { status: 502 })
   }
 }

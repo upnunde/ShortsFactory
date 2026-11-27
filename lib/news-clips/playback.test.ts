@@ -3,6 +3,7 @@ import test from "node:test"
 
 import {
   NEWS_SOURCE_PLAYBACK_RATE,
+  normalizeSourcePlaybackRate,
   quoteOutputDurationSeconds,
   scaleQuoteTimelineSeconds,
   unscaleQuoteTimelineSeconds,
@@ -10,6 +11,12 @@ import {
 
 test("원본 영상은 배속 없이 원배속으로 재생한다", () => {
   assert.equal(NEWS_SOURCE_PLAYBACK_RATE, 1)
+})
+
+test("본문 배속은 허용 목록만 받는다", () => {
+  assert.equal(normalizeSourcePlaybackRate(1.2), 1.2)
+  assert.equal(normalizeSourcePlaybackRate("1.5"), 1.5)
+  assert.equal(normalizeSourcePlaybackRate(2), 1)
 })
 
 test("직접 발언 출력 길이와 자막 타임코드는 원본 구간과 같다", () => {

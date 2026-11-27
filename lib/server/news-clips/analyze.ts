@@ -14,6 +14,7 @@ import {
 } from "@/lib/news-clips/text-layout"
 import { parseTranscript } from "@/lib/news-clips/transcript"
 import { buildSourceAssemblyPlan } from "@/lib/news-clips/source-assembly"
+import { reportEndingStyleIssues } from "@/lib/news-clips/script-style"
 import {
   buildBuildup2Scenes,
   localBuildup2Draft,
@@ -67,6 +68,44 @@ export type NewsAnalysisSourceContext = {
   }>
 }
 
+/**
+ * 정밀 STT를 돌릴 범위만 고르는 빠른 로컬 경로다. 대본·장면·CTA까지
+ * 만드는 analyzeNewsTranscript를 예비 선택용으로 한 번 더 실행하지 않는다.
+ */
+export function selectNewsTranscriptRange(
+  transcriptText: string,
+  settings: NewsClipSettings,
+  issue: NewsIssueFocus,
+  productionMode: NewsClipProductionMode = "report",
+  detectedSilences: RemovedRange[] = []
+) {
+  const transcript = parseTranscript(transcriptText)
+  if (transcript.length === 0) throw new Error("empty-transcript")
+  const localCandidates =
+    productionMode === "buildup2"
+      ? buildCompleteUtteranceCandidates(transcript)
+      : buildCandidateWindows(transcript, settings)
+  if (localCandidates.length === 0) throw new Error("no-candidates")
+  const selected = bestCandidate(
+    fitCandidateTitles(localCandidates, settings),
+    issue
+  )
+  if (productionMode !== "buildup2") {
+    return { start: selected.sourceStart, end: selected.sourceEnd }
+  }
+  const draft = localBuildup2Draft(
+    transcript,
+    selected,
+    settings,
+    detectedSilences
+  )
+  const quote = draft.preferred.find((scene) => scene.id === "buildup2-quote")
+  return {
+    start: quote?.sourceStart ?? selected.sourceStart,
+    end: quote?.sourceEnd ?? selected.sourceEnd,
+  }
+}
+
 export async function analyzeNewsTranscript(
   transcriptText: string,
   settings: NewsClipSettings,
@@ -92,10 +131,22 @@ export async function analyzeNewsTranscript(
   if (localCandidates.length === 0) throw new Error("no-candidates")
   let candidates = fitCandidateTitles(localCandidates, settings)
   let analysisMode: "claude" | "local" = "local"
-  if (useClaude) {
-    try {
-      candidates = fitCandidateTitles(
-        await refineWithClaude(
+  const localSelectedCandidate = lockCandidateToAngleRange(
+    bestCandidate(candidates, sourceContext.issue),
+    transcript,
+    sourceContext.lockedRange
+  )
+  const hasStableLockedRange = Boolean(
+    sourceContext.lockedRange &&
+    Math.abs(sourceContext.lockedRange.end - sourceContext.lockedRange.start) >=
+      3
+  )
+  // 핵심 주제 선택 단계에서 시간 구간이 이미 잠겼다면 제목 다듬기와
+  // 본문/서두 작성은 서로의 결과를 필요로 하지 않는다. 두 Claude 호출을
+  // 동시에 시작하고, 아래에서 기존과 같은 순서로 결과만 합친다.
+  const candidateRefinementPromise = useClaude
+    ? settlePromise(
+        refineWithClaude(
           transcript,
           localCandidates,
           settings,
@@ -106,11 +157,32 @@ export async function analyzeNewsTranscript(
             : sourceContext.channelDirection,
           sourceContext.directSource === true,
           sourceContext.avoidPrevious?.titles ?? []
-        ),
-        settings
+        )
       )
+    : undefined
+  const buildupDraftPromise =
+    useClaude && hasStableLockedRange && productionMode === "buildup2"
+      ? settlePromise(
+          buildup2WithClaude(transcript, localSelectedCandidate, sourceContext)
+        )
+      : undefined
+  const reportDraftPromise =
+    useClaude && hasStableLockedRange && productionMode === "report"
+      ? settlePromise(
+          reportWithClaude(
+            transcript,
+            localSelectedCandidate,
+            settings,
+            sourceContext
+          )
+        )
+      : undefined
+  if (candidateRefinementPromise) {
+    const refined = await candidateRefinementPromise
+    if (refined.ok) {
+      candidates = fitCandidateTitles(refined.value, settings)
       analysisMode = "claude"
-    } catch {
+    } else {
       candidates = fitCandidateTitles(localCandidates, settings)
     }
   }
@@ -128,7 +200,8 @@ export async function analyzeNewsTranscript(
       sourceContext,
       useClaude,
       analysisMode,
-      detectedSilences
+      detectedSilences,
+      buildupDraftPromise ? await buildupDraftPromise : undefined
     )
   }
   // 보도형은 TTS 대본이 최종 길이를 결정한다. 목표 초수에 맞추기 위해
@@ -143,16 +216,18 @@ export async function analyzeNewsTranscript(
   })
   try {
     if (useClaude) {
-      report = await reportWithClaude(
-        transcript,
-        {
-          ...selectedCandidate,
-          sourceStart: windowStart,
-          sourceEnd: windowEnd,
-        },
-        settings,
-        sourceContext
-      )
+      report = reportDraftPromise
+        ? settledValue(await reportDraftPromise)
+        : await reportWithClaude(
+            transcript,
+            {
+              ...selectedCandidate,
+              sourceStart: windowStart,
+              sourceEnd: windowEnd,
+            },
+            settings,
+            sourceContext
+          )
       analysisMode = "claude"
     }
   } catch (error) {
@@ -226,7 +301,10 @@ async function analyzeBuildup2Transcript(
   sourceContext: NewsAnalysisSourceContext,
   useClaude: boolean,
   analysisMode: "claude" | "local",
-  detectedSilences: RemovedRange[]
+  detectedSilences: RemovedRange[],
+  precomputedClaudeDraft?: SettledResult<
+    Awaited<ReturnType<typeof buildup2WithClaude>>
+  >
 ) {
   const sourceAssembly = buildSourceAssemblyPlan(sourceContext.lockedRanges)
   const lockedRanges = sourceAssembly.ranges
@@ -250,11 +328,9 @@ async function analyzeBuildup2Transcript(
   let mode = analysisMode
   if (useClaude) {
     try {
-      const claudeDraft = await buildup2WithClaude(
-        transcript,
-        selectedCandidate,
-        sourceContext
-      )
+      const claudeDraft = precomputedClaudeDraft
+        ? settledValue(precomputedClaudeDraft)
+        : await buildup2WithClaude(transcript, selectedCandidate, sourceContext)
       const locked = sourceContext.lockedRange
       const highlightStart = locked
         ? Math.min(locked.start, locked.end)
@@ -940,6 +1016,36 @@ async function reportWithClaude(
       value.visuals = retryValue.visuals ?? value.visuals
     }
   }
+  const endingStyleIssues = reportEndingStyleIssues(script)
+  if (endingStyleIssues.length > 0) {
+    try {
+      const retry = await claudeText(
+        [
+          "아래 시사 논평은 내용이 아니라 문장 종결 리듬만 고쳐야 한다.",
+          "사실·수치·인물·주장·문장 순서·문장 수·질문·마지막 댓글 유도는 그대로 유지한다.",
+          "기존 자막 호흡 줄바꿈도 가능한 한 유지한다.",
+          "'했어/됐어/있어/없어' 계열은 전체에서 최대 두 번만 쓰고 서로 연속해서 쓰지 않는다.",
+          "'~야', '~라는 거야', '~인 셈이지', '~로 보여', '~일까?', '~아닐까?'처럼 문맥에 맞는 차분한 반말을 섞는다.",
+          "억지로 어미만 치환하지 말고 문장 전체를 자연스러운 한국어로 다듬되 의미는 바꾸지 않는다.",
+          "존댓말과 새로운 사실은 추가하지 않는다.",
+          "JSON 객체만 출력한다: {script:string}",
+        ].join("\n"),
+        JSON.stringify({ script, endingStyleIssues }),
+        1600
+      )
+      const retryValue = JSON.parse(stripFence(retry)) as { script?: unknown }
+      const retryScript =
+        typeof retryValue.script === "string" ? retryValue.script.trim() : ""
+      if (
+        retryScript &&
+        reportEndingStyleIssues(retryScript).length < endingStyleIssues.length
+      ) {
+        script = retryScript
+      }
+    } catch {
+      // 스타일 보정 실패만으로 사실 검증을 마친 원본 대본을 버리지는 않는다.
+    }
+  }
   if (
     !sourceContext.directSource &&
     !scriptMatchesIssueFocus(script, sourceContext.issue)
@@ -1218,6 +1324,20 @@ function textsTooSimilar(left: string, right: string) {
     if (a[index] === b[index]) same += 1
   }
   return same / sample >= 0.82
+}
+
+type SettledResult<T> = { ok: true; value: T } | { ok: false; error: unknown }
+
+function settlePromise<T>(promise: Promise<T>): Promise<SettledResult<T>> {
+  return promise.then(
+    (value) => ({ ok: true, value }),
+    (error: unknown) => ({ ok: false, error })
+  )
+}
+
+function settledValue<T>(result: SettledResult<T>): T {
+  if (result.ok) return result.value
+  throw result.error
 }
 
 function stripFence(value: string) {

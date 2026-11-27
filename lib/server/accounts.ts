@@ -11,6 +11,7 @@ export type AccountPlatform = (typeof ACCOUNT_PLATFORMS)[number]
 export type AccountStatus = {
   hasApp: boolean
   connected: boolean
+  needsReconnect: boolean
   accountId: string | null
   accountName: string | null
   avatarUrl: string | null
@@ -28,6 +29,7 @@ type StoredToken = {
   accountName: string
   avatarUrl?: string
   connectedAt: string
+  invalidatedAt?: string
 }
 
 const credentialsDir = path.join(process.cwd(), "config", "credentials")
@@ -179,6 +181,9 @@ export async function youtubeAccessToken(profileId = "default") {
   if (!app || !token) {
     throw new Error("youtube-not-connected")
   }
+  if (token.invalidatedAt) {
+    throw new Error("youtube-refresh-failed")
+  }
   if (!token.refreshToken) {
     return token.accessToken
   }
@@ -193,11 +198,29 @@ export async function youtubeAccessToken(profileId = "default") {
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body,
   })
-  const json = (await response.json()) as { access_token?: string }
+  const json = (await response.json()) as {
+    access_token?: string
+    error?: string
+  }
   if (!response.ok || !json.access_token) {
+    if (json.error === "invalid_grant" && !tokenFromEnv("youtube", profileId)) {
+      try {
+        await writeFile(
+          tokenPath("youtube", profileId),
+          JSON.stringify({
+            ...token,
+            invalidatedAt: new Date().toISOString(),
+          }),
+          { mode: 0o600 }
+        )
+      } catch {
+        // 토큰 파일을 쓸 수 없더라도 실제 인증 실패를 우선한다.
+      }
+    }
     throw new Error("youtube-refresh-failed")
   }
-  const refreshed = { ...token, accessToken: json.access_token }
+  const { invalidatedAt: _invalidatedAt, ...validToken } = token
+  const refreshed = { ...validToken, accessToken: json.access_token }
   // Vercel은 로컬 파일을 유지하지 않으므로 환경변수 토큰은 메모리만 갱신한다.
   if (!tokenFromEnv("youtube", profileId)) {
     try {
@@ -241,7 +264,8 @@ async function statusFor(
   const token = await readToken(platform, profileId)
   return {
     hasApp: app !== null,
-    connected: token !== null,
+    connected: token !== null && !token.invalidatedAt,
+    needsReconnect: Boolean(token?.invalidatedAt),
     accountId: token?.accountId ?? null,
     accountName: token?.accountName ?? null,
     avatarUrl: token?.avatarUrl ?? null,
@@ -262,8 +286,14 @@ async function readToken(
   profileId: string
 ): Promise<StoredToken | null> {
   const fromFile = await readJson<StoredToken>(tokenPath(platform, profileId))
-  if (fromFile?.accessToken || fromFile?.refreshToken) return fromFile
-  return tokenFromEnv(platform, profileId)
+  if (
+    (fromFile?.accessToken || fromFile?.refreshToken) &&
+    !fromFile.invalidatedAt
+  ) {
+    return fromFile
+  }
+  const fromEnv = tokenFromEnv(platform, profileId)
+  return fromEnv ?? fromFile
 }
 
 /** Vercel 등 파일 저장이 없는 환경에서 YouTube 업로드 연결을 유지한다. */
