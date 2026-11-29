@@ -119,6 +119,41 @@ test("짧은 자연 호흡 여백은 잠긴 영상 범위에 그대로 둔다", 
   })
 })
 
+test("앞 문장에 단어 타임스탬프가 없어도 확정 구간 시작을 뒤로 밀지 않는다", () => {
+  const mixed: TranscriptSegment[] = [
+    {
+      id: "intro",
+      text: "안녕하십니까. 저는 대전에 살고 있는 고등학생 열 여덟 살 손상우입니다.",
+      start: 3,
+      end: 14,
+      speaker: "a",
+      words: [],
+    },
+    {
+      id: "body",
+      text: "재판을 통해 무죄를 입증하고 당당히 국민 앞에 나오면 됩니다.",
+      start: 42,
+      end: 58,
+      speaker: "a",
+      words: [
+        { text: "재판을", start: 42, end: 42.6 },
+        { text: "통해", start: 42.6, end: 43 },
+        { text: "무죄를", start: 43, end: 43.6 },
+        { text: "입증하고", start: 43.6, end: 44.4 },
+        { text: "당당히", start: 44.4, end: 45 },
+        { text: "국민", start: 45, end: 45.4 },
+        { text: "앞에", start: 45.4, end: 45.8 },
+        { text: "나오면", start: 45.8, end: 46.4 },
+        { text: "됩니다.", start: 57.2, end: 58 },
+      ],
+    },
+  ]
+
+  const tightened = tightenLockedSourceRangeToSpeech(3, 59, mixed)
+  assert.equal(tightened.start, 3)
+  assert.ok(tightened.end >= 58)
+})
+
 test("시간 상한 없이 현재 문장이 끝나는 지점까지 연장한다", () => {
   const longTranscript: TranscriptSegment[] = [
     {

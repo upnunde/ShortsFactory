@@ -75,6 +75,32 @@ test("보도 대본의 모든 문장을 자료 화면으로 기본 배치한다"
   assert.ok(scenes[1].sourceEnd <= 30)
 })
 
+test("선택한 원본 구간의 첫 장면은 앞 문맥이 잘리지 않게 시작점을 유지한다", () => {
+  const scenes = buildReportScenes(
+    "재판을 통해 무죄를 입증하고 당당히 국민 앞에 나오면 됩니다.",
+    [
+      {
+        id: "intro",
+        text: "안녕하십니까. 저는 대전에 살고 있는 고등학생 열 여덟 살 손상우입니다.",
+        start: 3,
+        end: 14,
+        words: [],
+      },
+      {
+        id: "body",
+        text: "이재명도 억울하다면 당당하다면 재판을 통해 무죄를 입증하고 당당히 국민 앞에 나오면 됩니다.",
+        start: 42,
+        end: 58,
+        words: [],
+      },
+    ],
+    3,
+    58
+  )
+
+  assert.equal(scenes[0]?.sourceStart, 3)
+})
+
 test("보도형 구간별 저장은 문장 수가 바뀌어도 서두·본문 경계를 유지한다", () => {
   const leadPreferred: NewsReportScene[] = [
     {
@@ -363,7 +389,7 @@ test("문장별 TTS 길이를 기준으로 자막 타임라인을 연속 배치�
   assert.equal(subtitles[0].end, 2.5)
   assert.equal(subtitles[1].start, 2.5)
   assert.equal(subtitles[1].end, 6.25)
-  assert.deepEqual(subtitles[1].emphasis, ["30만"])
+  assert.deepEqual(subtitles[1].emphasis, [])
 })
 
 test("대본에 지정한 자연스러운 자막 호흡을 그대로 보존한다", () => {

@@ -10,6 +10,7 @@ import {
 import { snapSourceRangeToCompleteUtterance } from "@/lib/news-clips/speech-bounds"
 import { parseTranscript } from "@/lib/news-clips/transcript"
 import type { NewsClipProductionMode } from "@/lib/news-clips/types"
+import type { IssueAngleContext } from "@/lib/news-clips/issue-angle-context"
 
 function stripFence(value: string) {
   return value
@@ -24,6 +25,7 @@ export async function extractNewsAngles(
     productionMode: NewsClipProductionMode
     sourceTitle?: string
     issueTitle?: string
+    issueContext?: IssueAngleContext | null
     directSource?: boolean
     focus?: string
   }
@@ -63,7 +65,12 @@ export async function extractNewsAngles(
       "첫 발언만 들어도 누가·무엇이·어떻게 됐는지 이해되어야 한다. '살았습니다', '문제였습니다'처럼 주어나 대상이 빠진 결론부터 시작하지 않는다.",
       "구간에 해당 각도의 핵심 발언이 실제로 들어 있어야 한다. 다른 각도 구간과 과도하게 겹치지 않게 한다.",
       options.sourceTitle?.trim()
-        ? "sourceTitle은 원본 영상 제작자가 내세운 핵심 논점이므로 분석의 중심 가설로 삼는다. 단, 단순 파일명·날짜·ID처럼 의미 없는 제목이면 이 규칙을 무시한다. 첫 번째 후보는 제목이 말하는 사건·주장을 가장 잘 설명하는 실제 발언 구간으로 만들고, 나머지 후보도 제목과 연결되는 배경·근거·반박·파장을 우선한다. 다만 제목이 과장됐거나 자막 내용과 다르면 제목에 억지로 맞추지 말고 실제 발언을 우선한다. 제목과 내용의 차이 자체가 원본에서 확인될 때만 그 차이를 후보로 만든다."
+        ? options.issueContext
+          ? "sourceTitle은 검색 기사 주제를 뒷받침할 원본 영상의 제목일 뿐 분석 주제를 바꾸는 기준이 아니다."
+          : "sourceTitle은 원본 영상 제작자가 내세운 핵심 논점이므로 분석의 중심 가설로 삼는다. 단, 단순 파일명·날짜·ID처럼 의미 없는 제목이면 이 규칙을 무시한다. 첫 번째 후보는 제목이 말하는 사건·주장을 가장 잘 설명하는 실제 발언 구간으로 만들고, 나머지 후보도 제목과 연결되는 배경·근거·반박·파장을 우선한다. 다만 제목이 과장됐거나 자막 내용과 다르면 제목에 억지로 맞추지 말고 실제 발언을 우선한다. 제목과 내용의 차이 자체가 원본에서 확인될 때만 그 차이를 후보로 만든다."
+        : "",
+      options.issueContext
+        ? "자동검색에서 사용자가 선택한 검색 기사 묶음이 분석의 기준이다. issueContext의 title·articleTitles·keywords가 공통으로 가리키는 사건과 논점을 중심으로만 후보를 만든다. 원본 영상 자막은 그 주제를 설명하거나 뒷받침하는 실제 근거 구간을 찾는 데 사용한다. 기사 주제와 무관한 영상 속 다른 뉴스·발언은 중요해 보여도 후보로 만들지 않는다. 기사 제목에 없는 세부 사실은 자막에서 확인될 때만 쓴다."
         : "",
       options.directSource
         ? "사용자가 지정한 원본 영상이다. 영상 내용 자체를 기준으로 각도를 뽑는다."
@@ -81,6 +88,7 @@ export async function extractNewsAngles(
       productionMode: options.productionMode,
       sourceTitle: options.sourceTitle ?? "",
       issueTitle: options.issueTitle ?? "",
+      issueContext: options.issueContext ?? null,
       directSource: options.directSource === true,
       focus: options.focus?.trim() ?? "",
       coverage,

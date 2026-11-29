@@ -162,7 +162,7 @@ export async function POST(request: Request) {
           ? "비공개·연령 제한 또는 재생할 수 없는 영상입니다. 다른 공개 URL을 입력해 주세요."
           : code === "video-downloader-unavailable"
             ? "YouTube 영상 도구를 실행하지 못했습니다. 잠시 후 다시 시도해 주세요."
-            : "YouTube 영상을 받지 못했습니다. URL을 확인하거나 영상 파일을 올려 주세요."
+            : "YouTube 영상을 받지 못했습니다. 잠시 후 다시 시도하거나 영상 파일을 올려 주세요."
       return NextResponse.json({ message }, { status: 422 })
     }
     const message =

@@ -1662,6 +1662,7 @@ function transcriptRangeHasReliableWords(
   const reviewedTimeline =
     segments.length > 0 &&
     segments.every((segment) => segment.captionBoundarySource !== undefined)
+  if (transcriptRangeHasSpeechCoverageGaps(segments, range)) return false
   if (reviewedTimeline && words.length >= 3) return true
   return (
     words.length >= 3 &&
@@ -1669,6 +1670,44 @@ function transcriptRangeHasReliableWords(
       words.length >=
       0.7
   )
+}
+
+function transcriptRangeHasSpeechCoverageGaps(
+  segments: TranscriptSegment[],
+  range: { start: number; end: number },
+  maxGapSeconds = 1.5
+) {
+  const speeches = segments
+    .map((segment) => {
+      const words = segment.words.filter(
+        (word) =>
+          word.text.trim() &&
+          word.end > word.start &&
+          word.end > range.start &&
+          word.start < range.end
+      )
+      if (words.length) {
+        return {
+          start: Math.max(range.start, words[0]!.start),
+          end: Math.min(range.end, words.at(-1)!.end),
+        }
+      }
+      if (!segment.text.trim()) return null
+      return {
+        start: Math.max(range.start, segment.start),
+        end: Math.min(range.end, segment.end),
+      }
+    })
+    .filter((speech): speech is { start: number; end: number } =>
+      Boolean(speech && speech.end > speech.start + 0.05)
+    )
+    .sort((left, right) => left.start - right.start || left.end - right.end)
+  if (speeches.length < 2) return false
+  for (let index = 1; index < speeches.length; index += 1) {
+    const gap = speeches[index]!.start - speeches[index - 1]!.end
+    if (gap >= maxGapSeconds) return true
+  }
+  return false
 }
 
 function mergeTimeRanges(ranges: Array<{ start: number; end: number }>) {

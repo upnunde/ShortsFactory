@@ -13,9 +13,6 @@ import type {
   TranscriptSegment,
 } from "./types.ts"
 
-const EMPHASIS =
-  /(?:\d[\d,.]*\s*(?:%|원|명|건|배|조|억|만)?|정부|국회|대통령|피해|세금|일자리|안보|외교|사법)/g
-
 type SpeechAlignmentUnit = {
   text: string
   start: number
@@ -905,8 +902,12 @@ export function buildReportScenes(
     const usesSupportingSource = Boolean(
       saved?.sourceId && defaultSourceId && saved.sourceId !== defaultSourceId
     )
+    const preserveSelectedRangeStart =
+      index === 0 && !saved && !usesSupportingSource
     const start = usesSupportingSource
       ? Math.max(0, requestedStart)
+      : preserveSelectedRangeStart
+        ? sourceStart
       : Math.max(sourceStart, Math.min(sourceEnd - 0.5, requestedStart))
     const requestedEnd = saved?.sourceEnd ?? segment?.end ?? start + 5
     const end = usesSupportingSource
@@ -1033,7 +1034,8 @@ export function reportSubtitles(
         start: round(start),
         end: round(end),
         text,
-        emphasis: [...new Set(text.match(EMPHASIS) ?? [])],
+        // 강조 단어는 4번에서 사용자가 직접 넣을 때만 쓴다.
+        emphasis: [],
         emphasisColor: "yellow",
       } satisfies SubtitleCue
     })
@@ -1529,7 +1531,7 @@ export function retimeSubtitleCuesToScenes(
           start: scene.start,
           end: scene.end,
           text,
-          emphasis: [...new Set(text.match(EMPHASIS) ?? [])],
+          emphasis: [],
           emphasisColor: "yellow" as const,
         }))
     if (!sceneCues.length) return []
@@ -1755,7 +1757,7 @@ export function subtitleCuesFromSpeechAlignment(
     ),
     ...subtitleCueSourceRange(scene, chunk),
     text: chunk.text,
-    emphasis: [...new Set(chunk.text.match(EMPHASIS) ?? [])],
+    emphasis: [],
     emphasisColor: "yellow" as const,
   })) satisfies SubtitleCue[]
 }

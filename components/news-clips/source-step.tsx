@@ -516,6 +516,7 @@ export function NewsClipSourceStep({
                     {!isBuildup2 ? (
                       <Button
                         size="sm"
+                        variant="outline"
                         isDisabled={busy !== ""}
                         onPress={onStartReportScript}
                       >

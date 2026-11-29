@@ -21,9 +21,9 @@ test("YouTube 영상은 호환 클라이언트와 720p H.264 우선 포맷으로
     YOUTUBE_EXTRACTOR_ARGS
   )
   assert.equal(args[args.indexOf("-f") + 1], YOUTUBE_VIDEO_FORMAT)
-  assert.equal(args.includes("--write-auto-subs"), true)
-  assert.equal(args[args.indexOf("--sub-langs") + 1], "ko.*,ko,en.*,en")
-  assert.equal(args.includes("--js-runtimes"), false)
+  assert.equal(args.includes("--write-auto-subs"), false)
+  assert.equal(args.includes("--write-subs"), false)
+  assert.equal(args[args.indexOf("--js-runtimes") + 1], "node")
   assert.equal(args.at(-1), "https://www.youtube.com/watch?v=MmQeGynBohk")
 })
 
@@ -59,6 +59,16 @@ test("비공개 영상과 실행기 오류를 구분한다", () => {
   )
   assert.equal(
     ytDlpFailureKind("ERROR: The page needs to be reloaded"),
+    "retryable"
+  )
+  assert.equal(
+    ytDlpFailureKind(
+      "ERROR: Sign in to confirm you’re not a bot. Use --cookies-from-browser"
+    ),
+    "retryable"
+  )
+  assert.equal(
+    ytDlpFailureKind("WARNING: Unable to download webpage: HTTP Error 429"),
     "retryable"
   )
 })

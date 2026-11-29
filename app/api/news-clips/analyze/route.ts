@@ -172,7 +172,8 @@ export async function POST(request: Request) {
     ? createHash("sha256").update(pasted).digest("hex")
     : "stored-transcript"
   const sourceSetKey = [
-    "issue-script-v9-manual-hook-selection",
+    // v11: 확정 구간 안 긴 빈 구멍은 Whisper로 다시 듣고, 맞춰 둔 자막은 유지
+    "issue-script-v11-fill-caption-gaps",
     productionMode,
     directSource ? "direct" : "issue",
     sourceId,
@@ -541,6 +542,9 @@ function transcriptRangeHasReliableWords(
   const reviewedTimeline =
     segments.length > 0 &&
     segments.every((segment) => segment.captionBoundarySource !== undefined)
+  // 검수 전이라도 구간 안에 긴 빈 구멍이 있으면 유튜브 자막 누락으로 보고
+  // Whisper로 다시 듣는다. (예: 11~13초 "모든 국민은 법 앞에 평등합니다")
+  if (transcriptRangeHasSpeechCoverageGaps(segments, range)) return false
   if (reviewedTimeline && words.length >= 3) return true
   return (
     words.length >= 3 &&
@@ -548,6 +552,45 @@ function transcriptRangeHasReliableWords(
       words.length >=
       0.7
   )
+}
+
+/** 확정 구간 안에서 연속 발화 사이가 너무 비면 자막 누락으로 본다. */
+function transcriptRangeHasSpeechCoverageGaps(
+  segments: ReturnType<typeof parseTranscript>,
+  range: { start: number; end: number },
+  maxGapSeconds = 1.5
+) {
+  const speeches = segments
+    .map((segment) => {
+      const words = segment.words.filter(
+        (word) =>
+          word.text.trim() &&
+          word.end > word.start &&
+          word.end > range.start &&
+          word.start < range.end
+      )
+      if (words.length) {
+        return {
+          start: Math.max(range.start, words[0]!.start),
+          end: Math.min(range.end, words.at(-1)!.end),
+        }
+      }
+      if (!segment.text.trim()) return null
+      return {
+        start: Math.max(range.start, segment.start),
+        end: Math.min(range.end, segment.end),
+      }
+    })
+    .filter((speech): speech is { start: number; end: number } =>
+      Boolean(speech && speech.end > speech.start + 0.05)
+    )
+    .sort((left, right) => left.start - right.start || left.end - right.end)
+  if (speeches.length < 2) return false
+  for (let index = 1; index < speeches.length; index += 1) {
+    const gap = speeches[index]!.start - speeches[index - 1]!.end
+    if (gap >= maxGapSeconds) return true
+  }
+  return false
 }
 
 type TranscriptRefinementStatus =

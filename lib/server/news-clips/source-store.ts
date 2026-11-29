@@ -330,8 +330,8 @@ export async function downloadApprovedSource(
     )
     if (!completedVideo) throw error
   }
-  // 첫 yt-dlp 호출에서 영상·메타데이터·자막을 함께 받는다. 플랫폼이
-  // 결합 요청에서 자막을 주지 않은 경우에만 별도 자막 조회로 보완한다.
+  // 영상은 단독으로 받고, 자막은 별도 조회로 붙인다.
+  // (자막 429가 영상 다운로드를 같이 죽이지 않도록)
   if (!(await copyDownloadedSubtitle(folder))) {
     await downloadSubtitles(folder, source.originalUrl)
     await copyDownloadedSubtitle(folder)

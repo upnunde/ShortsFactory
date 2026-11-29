@@ -6,9 +6,6 @@ import type {
 } from "./types"
 import { sourceToOutputTime } from "./timeline.ts"
 
-const EMPHASIS =
-  /(?:\d[\d,.]*\s*(?:%|원|명|건|배|조|억|만)?|피해|세금|일자리|안보|재판|규제)/g
-
 export function buildSubtitles(
   segments: TranscriptSegment[],
   keep: KeepRange[],
@@ -57,7 +54,8 @@ export function buildSubtitles(
         start,
         end,
         text,
-        emphasis: [...new Set(text.match(EMPHASIS) ?? [])],
+        // 강조 단어는 4번에서 사용자가 직접 넣을 때만 쓴다.
+        emphasis: [],
         emphasisColor: "yellow" as const,
       },
     ]

@@ -20,6 +20,7 @@ import { transcribeWithLocalWhisper } from "@/lib/server/news-clips/whisper"
 import { detectAudioSilence } from "@/lib/server/news-clips/vad"
 import { extractVideoSummaryPlan } from "@/lib/server/news-clips/video-summary"
 import { videoSummaryPlanToAngleOptions } from "@/lib/news-clips/video-summary"
+import type { IssueAngleContext } from "@/lib/news-clips/issue-angle-context"
 
 export const runtime = "nodejs"
 
@@ -30,6 +31,7 @@ export async function POST(request: Request) {
     productionMode?: unknown
     sourceSelectionMode?: unknown
     issueTitle?: unknown
+    issueContext?: unknown
     directSource?: unknown
     focus?: unknown
     refresh?: unknown
@@ -42,6 +44,7 @@ export async function POST(request: Request) {
       ? "video-summary"
       : "single-range"
   const directSource = body?.directSource === true
+  const issueContext = normalizeIssueContext(body?.issueContext)
   const focus =
     typeof body?.focus === "string" ? body.focus.trim().slice(0, 300) : ""
   const sourceId = typeof body?.sourceId === "string" ? body.sourceId : ""
@@ -114,6 +117,7 @@ export async function POST(request: Request) {
         directSource,
         issueTitle:
           typeof body?.issueTitle === "string" ? body.issueTitle.trim() : "",
+        issueContext,
         focus,
         sourceTitle: source.title,
         titleCardSeconds: settings.titleCardSeconds,
@@ -186,6 +190,7 @@ export async function POST(request: Request) {
         sourceTitle: source.title,
         issueTitle:
           typeof body?.issueTitle === "string" ? body.issueTitle.trim() : "",
+        issueContext,
         directSource,
         focus,
       }),
@@ -217,5 +222,30 @@ export async function POST(request: Request) {
       },
       { status: 500 }
     )
+  }
+}
+
+function normalizeIssueContext(value: unknown): IssueAngleContext | null {
+  if (!value || typeof value !== "object") return null
+  const context = value as Record<string, unknown>
+  const title =
+    typeof context.title === "string" ? context.title.trim().slice(0, 120) : ""
+  if (!title) return null
+  const strings = (input: unknown, limit: number, length: number) =>
+    Array.isArray(input)
+      ? input
+          .filter((item): item is string => typeof item === "string")
+          .map((item) => item.trim().slice(0, length))
+          .filter(Boolean)
+          .slice(0, limit)
+      : []
+  return {
+    title,
+    keywords: strings(context.keywords, 8, 60),
+    recommendationReason:
+      typeof context.recommendationReason === "string"
+        ? context.recommendationReason.trim().slice(0, 300)
+        : "",
+    articleTitles: strings(context.articleTitles, 5, 180),
   }
 }

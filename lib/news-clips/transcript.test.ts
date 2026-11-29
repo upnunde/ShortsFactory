@@ -895,7 +895,10 @@ test("삭제된 시간을 반영해 자막을 다시 맞춘다", () => {
   ])
   assert.ok(captions.length >= 2)
   assert.equal(captions.at(-1)?.end, 4)
-  assert.ok(captions.flatMap((caption) => caption.emphasis).includes("20%"))
+  assert.deepEqual(
+    captions.flatMap((caption) => caption.emphasis),
+    []
+  )
 })
 
 test("인트로 제목은 의미가 분리된 두 개의 한 줄 제목으로 맞춘다", () => {

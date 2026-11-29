@@ -42,9 +42,9 @@ export function snapSourceRangeToSpeech(
 }
 
 /**
- * 사용자가 확정한 범위 밖으로 넓히지 않고 실제 단어가 있는 양끝만 남긴다.
- * ASR segment의 표시 start/end와 단어 시간이 어긋난 오래된 프로젝트에서
- * 첫 단어 중간 영상이나 마지막 발화 뒤 무자막 꼬리가 붙는 현상을 복구한다.
+ * 사용자가 확정한 범위 밖으로 넓히지 않고 실제 발화가 있는 양끝만 남긴다.
+ * 단어 타임스탬프가 있는 구간은 단어를 쓰고, 없는 구간은 segment 경계를
+ * 발화로 본다. 앞 문장에 단어가 없다고 해서 시작을 뒤로 밀지 않는다.
  */
 export function tightenLockedSourceRangeToSpeech(
   start: number,
@@ -55,22 +55,39 @@ export function tightenLockedSourceRangeToSpeech(
   const spanStart = Math.max(0, Math.min(start, end))
   const spanEnd = Math.max(spanStart + 0.12, end)
   const maxNaturalPadding = Math.max(0, options.maxNaturalPaddingSeconds ?? 0.5)
-  const words = collectWords(transcript).filter(
-    (word) =>
-      word.start >= spanStart - 0.01 &&
-      word.end <= spanEnd + 0.01 &&
-      word.end > word.start
-  )
-  if (!words.length) {
+  const speechStarts: number[] = []
+  const speechEnds: number[] = []
+
+  for (const segment of transcript) {
+    if (!segment.text.trim()) continue
+    if (segment.end <= spanStart + 0.01 || segment.start >= spanEnd - 0.01) {
+      continue
+    }
+    const timedWords = segment.words.filter(
+      (word) =>
+        word.text.trim() &&
+        word.end > word.start &&
+        word.start >= spanStart - 0.01 &&
+        word.end <= spanEnd + 0.01
+    )
+    if (timedWords.length) {
+      speechStarts.push(timedWords[0]!.start)
+      speechEnds.push(timedWords.at(-1)!.end)
+      continue
+    }
+    speechStarts.push(Math.max(segment.start, spanStart))
+    speechEnds.push(Math.min(segment.end, spanEnd))
+  }
+
+  if (!speechStarts.length) {
     return { start: round(spanStart), end: round(spanEnd) }
   }
 
-  const first = words[0]!
-  const last = words.at(-1)!
+  const first = Math.min(...speechStarts)
+  const last = Math.max(...speechEnds)
   const tightenedStart =
-    first.start - spanStart > maxNaturalPadding ? first.start : spanStart
-  const tightenedEnd =
-    spanEnd - last.end > maxNaturalPadding ? last.end : spanEnd
+    first - spanStart > maxNaturalPadding ? first : spanStart
+  const tightenedEnd = spanEnd - last > maxNaturalPadding ? last : spanEnd
 
   return {
     start: round(tightenedStart),

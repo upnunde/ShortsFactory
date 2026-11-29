@@ -339,6 +339,13 @@ export function NewsClipAnglesStep({
                             </p>
                           ) : null}
                         </section>
+                      ) : angle.evidence ? (
+                        <section className="mt-4 border-t border-separator pt-4">
+                          <h3 className="text-sm font-semibold">기사 근거</h3>
+                          <p className="mt-3 text-sm leading-7 whitespace-pre-wrap">
+                            {angle.evidence}
+                          </p>
+                        </section>
                       ) : null}
                       {angle.keywords.length ? (
                         <p className="mt-3 text-xs text-muted">

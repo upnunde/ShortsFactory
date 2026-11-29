@@ -45,9 +45,13 @@ import {
   type NewsIssueSearchState,
   type RecommendedNewsIssue,
 } from "@/lib/news-clips/issues"
+import { buildIssueAngleContext } from "@/lib/news-clips/issue-angle-context"
 import type { NewsHistorySnapshot } from "@/lib/news-clips/history"
 import { issueTokens } from "@/lib/news-clips/discovery"
-import { initializeDirectReportProject } from "@/lib/news-clips/direct-report"
+import {
+  DIRECT_REPORT_CANDIDATE_ID,
+  initializeDirectReportProject,
+} from "@/lib/news-clips/direct-report"
 import { newsRenderSettingsKey } from "@/lib/news-clips/render-key"
 import { sourceCreditInputText } from "@/lib/news-clips/source-credit"
 import { normalizeFinalPlaybackRate } from "@/lib/news-clips/final-playback"
@@ -883,6 +887,13 @@ export function NewsClipsApp({
     const issueProject = resetNewsClipProjectProgress(project, selectedIssue)
     setProject(issueProject)
     setStep("issue")
+    if (
+      issueProject.productionMode === "report" &&
+      selectedIssue.directSource !== true
+    ) {
+      await runArticleIssue(issueProject, selectedIssue)
+      return
+    }
     const busyBase = `select-issue:${selectedIssue.id}`
     const videoBusyKey = `${busyBase}:video`
     const scriptBusyKey = `${busyBase}:script`
@@ -1014,6 +1025,161 @@ export function NewsClipsApp({
       stopDownloadProgress()
       updateOperationProgress(videoBusyKey, downloadJobId, null)
       setBusy("")
+    }
+  }
+
+  async function runArticleIssue(
+    issueProject: NewsClipProject,
+    selectedIssue: RecommendedNewsIssue
+  ) {
+    const busyKey = `select-issue:${selectedIssue.id}:script`
+    const runId = crypto.randomUUID()
+    updateOperationProgress(busyKey, runId, 1)
+    const stopProgressPolling = startNewsTaskProgressPolling(runId, (percent) =>
+      updateOperationProgress(busyKey, runId, percent)
+    )
+    setBusy(busyKey)
+    setNote("기사 본문을 읽고 핵심 주제를 정리하고 있습니다.")
+    try {
+      const sourceResponse = await fetch("/api/news-clips/source", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ preset: "report-script" }),
+      })
+      const source = (await sourceResponse.json()) as NewsSource & {
+        message?: string
+      }
+      if (!sourceResponse.ok || !source.id || !source.approved) {
+        throw new Error(source.message || "대본용 기본 화면을 준비하지 못했습니다.")
+      }
+      const articleProject: NewsClipProject = {
+        ...initializeDirectReportProject(issueProject, source),
+        selectedIssue,
+        sourceIssueId: selectedIssue.id,
+      }
+      setSourceSearch(normalizeNewsSourceSearchState(null))
+      await loadArticleAngles(articleProject, "", runId)
+    } catch (error) {
+      setNote(
+        error instanceof Error
+          ? error.message
+          : "기사에서 핵심 주제를 정리하지 못했습니다."
+      )
+      setStep("issue")
+    } finally {
+      stopProgressPolling()
+      updateOperationProgress(busyKey, runId, null)
+      setBusy("")
+    }
+  }
+
+  async function loadArticleAngles(
+    articleProject: NewsClipProject,
+    focus = "",
+    jobId?: string
+  ) {
+    const response = await fetch("/api/news-clips/article-report", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        profileId: activeProfileId,
+        action: "angles",
+        issue: articleProject.selectedIssue,
+        focus,
+        ...(jobId ? { jobId } : {}),
+      }),
+    })
+    const body = (await response.json()) as {
+      angles?: NewsAngleOption[]
+      message?: string
+    }
+    if (!response.ok || !body.angles?.length) {
+      throw new Error(body.message || "기사에서 핵심 주제를 정리하지 못했습니다.")
+    }
+    setProject({
+      ...articleProject,
+      angleOptions: normalizeAngleOptions(body.angles),
+      selectedAngleId: "",
+    })
+    advanceStep("angles")
+    setNote("")
+  }
+
+  async function runArticleAngle(angle: NewsAngleOption) {
+    if (!project.source) return
+    angleAbortRef.current?.abort()
+    const controller = new AbortController()
+    angleAbortRef.current = controller
+    const signal = controller.signal
+    const progressKey = `select-angle:${angle.id}:script`
+    const runId = crypto.randomUUID()
+    updateOperationProgress(progressKey, runId, 1)
+    const stopProgressPolling = startNewsTaskProgressPolling(runId, (percent) =>
+      updateOperationProgress(progressKey, runId, percent)
+    )
+    setProject((current) => ({ ...current, selectedAngleId: angle.id }))
+    setBusy(progressKey)
+    setNote("")
+    try {
+      const response = await fetch("/api/news-clips/article-report", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          profileId: activeProfileId,
+          action: "script",
+          issue: project.selectedIssue,
+          angle,
+          jobId: runId,
+        }),
+        signal,
+      })
+      const body = (await response.json()) as {
+        script?: string
+        message?: string
+      }
+      if (signal.aborted) return
+      if (!response.ok || !body.script) {
+        throw new Error(body.message || "대본을 만들지 못했습니다.")
+      }
+      const candidate = project.candidates.find(
+        (item) => item.id === project.selectedCandidateId
+      )
+      if (!candidate) throw new Error("대본을 만들지 못했습니다.")
+      const draft = prepareAutomaticDraft(
+        { ...project, selectedAngleId: angle.id },
+        project.source,
+        [],
+        project.candidates,
+        candidate,
+        [],
+        body.script,
+        [],
+        [],
+        project.keepRanges
+      )
+      const nextProject: NewsClipProject = {
+        ...draft,
+        angleOptions: project.angleOptions,
+        selectedAngleId: angle.id,
+        subtitles: [],
+        subtitleTimingsLocked: false,
+      }
+      setProject(nextProject)
+      prewarmReportVisualAssets(nextProject)
+      updateOperationProgress(progressKey, runId, 100)
+      advanceStep("script")
+    } catch (error) {
+      if (signal.aborted) return
+      setNote(
+        error instanceof Error ? error.message : "대본을 만들지 못했습니다."
+      )
+    } finally {
+      if (angleAbortRef.current === controller) {
+        angleAbortRef.current = null
+        setBusy("")
+      }
+      stopProgressPolling()
+      updateOperationProgress(progressKey, runId, null)
     }
   }
 
@@ -1787,13 +1953,21 @@ export function NewsClipsApp({
     })
     setBusy(sourceLabel === "파일" ? "file-source:script" : "url-source:script")
     setNote("영상 확인을 마쳤습니다. 핵심 내용을 정리하고 있습니다.")
-    await loadAnglesForSource(
-      sourceProject,
-      source,
-      selectedIssue,
-      true,
-      focus.trim().slice(0, 300)
-    )
+    try {
+      await loadAnglesForSource(
+        sourceProject,
+        source,
+        selectedIssue,
+        true,
+        focus.trim().slice(0, 300)
+      )
+    } catch (error) {
+      // 영상은 받았지만 핵심 분석이 실패하면 2번에 빈 후보만 남지 않게
+      // 1번으로 되돌리고 원인을 보여 준다.
+      setStep("issue")
+      setFurthestStep("issue")
+      throw error
+    }
   }
 
   async function loadSupportingSourcesInBackground({
@@ -1859,6 +2033,10 @@ export function NewsClipsApp({
     setBusy("angles")
     setNote("")
     try {
+      if (isArticleReportProject(project)) {
+        await loadArticleAngles(project, focus)
+        return
+      }
       await loadAnglesForSource(
         project,
         project.source,
@@ -1895,6 +2073,7 @@ export function NewsClipsApp({
         productionMode: sourceProject.productionMode,
         sourceSelectionMode: sourceProject.sourceSelectionMode,
         issueTitle: selectedIssue?.title ?? "",
+        issueContext: buildIssueAngleContext(selectedIssue),
         directSource,
         focus,
         ...(refresh ? { refresh: true } : {}),
@@ -1938,6 +2117,10 @@ export function NewsClipsApp({
 
   async function runSelectedAngle(angle: NewsAngleOption) {
     if (!project.source) return
+    if (isArticleReportProject(project)) {
+      await runArticleAngle(angle)
+      return
+    }
     angleAbortRef.current?.abort()
     const controller = new AbortController()
     angleAbortRef.current = controller
@@ -1950,7 +2133,23 @@ export function NewsClipsApp({
     const stopProgressPolling = startNewsTaskProgressPolling(runId, (percent) =>
       updateOperationProgress(progressKey, runId, percent)
     )
-    setProject((current) => ({ ...current, selectedAngleId: angle.id }))
+    // 2번 카드에 보인 구간이 실제 선택값이다. 저장돼 있던 각도 시간으로
+    // 되돌리면 3번 본문이 그 화면보다 뒤에서 시작한다.
+    const selectedAngleOptions = project.angleOptions.map((item) =>
+      item.id === angle.id
+        ? {
+            ...item,
+            sourceStart: angle.sourceStart,
+            sourceEnd: angle.sourceEnd,
+            ...(angle.ranges ? { ranges: angle.ranges } : {}),
+          }
+        : item
+    )
+    setProject((current) => ({
+      ...current,
+      selectedAngleId: angle.id,
+      angleOptions: selectedAngleOptions,
+    }))
     setBusy(progressKey)
     setNote("")
     try {
@@ -1976,6 +2175,8 @@ export function NewsClipsApp({
           angleSourceStart: angle.sourceStart,
           angleSourceEnd: angle.sourceEnd,
           angleSourceRanges: angle.ranges ?? [],
+          // 같은 구간 캐시가 옛 잘린 본문을 다시 쓰지 않게 항상 새로 분석한다.
+          reselect: true,
           jobId: runId,
         }),
         signal,
@@ -2006,7 +2207,7 @@ export function NewsClipsApp({
         {
           ...project,
           selectedAngleId: angle.id,
-          angleOptions: project.angleOptions,
+          angleOptions: selectedAngleOptions,
         },
         project.source,
         analysis.transcript,
@@ -2024,7 +2225,7 @@ export function NewsClipsApp({
       )
       const nextProject: NewsClipProject = {
         ...draft,
-        angleOptions: project.angleOptions,
+        angleOptions: selectedAngleOptions,
         selectedAngleId: angle.id,
         // 초안 렌더에서 실측 자막을 다시 잡는다. 기존 미리보기는 새 영상이 올 때까지 유지.
         subtitles: [],
@@ -2256,7 +2457,11 @@ export function NewsClipsApp({
             sourceOverview={project.sourceOverview}
             sourceId={project.source?.id ?? ""}
             sourceDuration={project.source?.durationSeconds ?? 0}
-            sourceTitle={project.source?.title}
+            sourceTitle={
+              isArticleReportProject(project)
+                ? project.selectedIssue?.title
+                : project.source?.title
+            }
             busy={busy}
             note={note}
             onRetry={(focus) => void retryAngles(focus)}
@@ -2378,6 +2583,16 @@ function newsSettingsTab(value: string | null) {
     value === "accounts"
     ? value
     : "search"
+}
+
+/** 보도형 자동검색 이슈는 영상 자막이 아니라 기사 본문으로 2·3번을 만든다. */
+function isArticleReportProject(draft: NewsClipProject) {
+  return (
+    draft.productionMode === "report" &&
+    draft.selectedCandidateId === DIRECT_REPORT_CANDIDATE_ID &&
+    draft.selectedIssue?.directSource !== true &&
+    Boolean(draft.selectedIssue?.articles.length)
+  )
 }
 
 function directSourceIssue(source: NewsSource): RecommendedNewsIssue {

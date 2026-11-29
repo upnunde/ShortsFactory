@@ -141,6 +141,7 @@ import {
   canUndoTranscriptSegmentMerge,
   clearLegacyAutomaticCaptionBoundaries,
   mergeTranscriptSegmentWithNext,
+  transcriptRangeIsReviewed,
   undoTranscriptSegmentMerge,
   updateTranscriptSegmentText,
 } from "@/lib/news-clips/transcript"
@@ -920,9 +921,13 @@ export function NewsClipReviewStep({
     ) {
       return
     }
+    // 이미 맞춰 둔 자막·검수 구간은 3번 재진입할 때 다시 쪼개지 않는다.
+    if (project.subtitleTimingsLocked) return
+    const reviewRange = { start: bodyReviewStart, end: bodyReviewEnd }
+    if (transcriptRangeIsReviewed(project.transcript, reviewRange)) return
     const reviewed = shortBreathReviewTranscript(
       project.transcript,
-      { start: bodyReviewStart, end: bodyReviewEnd },
+      reviewRange,
       subtitleLineCharacterLimit(settings.bodySubtitleText)
     )
     if (reviewed === project.transcript) return
@@ -938,6 +943,7 @@ export function NewsClipReviewStep({
     mode,
     onProject,
     project.productionMode,
+    project.subtitleTimingsLocked,
     project.transcript,
     settings.bodySubtitleText,
   ])
@@ -1443,11 +1449,20 @@ export function NewsClipReviewStep({
       onProject({ reportScript: completeReportScript })
       return
     }
-    const highlightBounds = buildup2HighlightBounds(
-      project.reportScenes,
-      candidate.sourceStart,
-      candidate.sourceEnd
-    )
+    const lockedBounds =
+      isBuildup2 && selectedAngle && angleHasLockedRange(selectedAngle)
+        ? {
+            start: Math.min(selectedAngle.sourceStart, selectedAngle.sourceEnd),
+            end: Math.max(selectedAngle.sourceStart, selectedAngle.sourceEnd),
+          }
+        : null
+    const highlightBounds =
+      lockedBounds ??
+      buildup2HighlightBounds(
+        project.reportScenes,
+        candidate.sourceStart,
+        candidate.sourceEnd
+      )
     const bodyScenes = isBuildup2
       ? buildBuildup2Scenes(
           bodyScript || completeReportScript,
@@ -1455,7 +1470,13 @@ export function NewsClipReviewStep({
           highlightBounds.end,
           project.transcript,
           project.source?.id ?? "",
-          project.reportScenes
+          project.reportScenes,
+          lockedBounds
+            ? {
+                startFloor: lockedBounds.start,
+                endCeiling: lockedBounds.end,
+              }
+            : undefined
         )
       : buildReportScenes(
           bodyScript || completeReportScript,
@@ -3035,11 +3056,23 @@ export function NewsClipReviewStep({
         onNote("선택된 후보 구간이 없습니다.")
         return null
       }
-      const highlightBounds = buildup2HighlightBounds(
-        draft.reportScenes,
-        candidate.sourceStart,
-        candidate.sourceEnd
+      const draftAngle = draft.angleOptions.find(
+        (item) => item.id === draft.selectedAngleId
       )
+      const lockedBounds =
+        isBuildup2 && draftAngle && angleHasLockedRange(draftAngle)
+          ? {
+              start: Math.min(draftAngle.sourceStart, draftAngle.sourceEnd),
+              end: Math.max(draftAngle.sourceStart, draftAngle.sourceEnd),
+            }
+          : null
+      const highlightBounds =
+        lockedBounds ??
+        buildup2HighlightBounds(
+          draft.reportScenes,
+          candidate.sourceStart,
+          candidate.sourceEnd
+        )
       const bodyScenes = isBuildup2
         ? buildBuildup2Scenes(
             bodyScript || completeReportScript,
@@ -3047,7 +3080,13 @@ export function NewsClipReviewStep({
             highlightBounds.end,
             draft.transcript,
             draft.source?.id ?? "",
-            draft.reportScenes
+            draft.reportScenes,
+            lockedBounds
+              ? {
+                  startFloor: lockedBounds.start,
+                  endCeiling: lockedBounds.end,
+                }
+              : undefined
           )
         : buildReportScenes(
             bodyScript || completeReportScript,
