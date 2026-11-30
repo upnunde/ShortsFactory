@@ -12,6 +12,14 @@ const nextConfig: NextConfig = {
   experimental: {
     proxyClientMaxBodySize: "4gb",
   },
+  // postinstall에서 받은 yt-dlp를 YouTube 원본을 다루는 서버 함수에 포함한다.
+  outputFileTracingIncludes: {
+    "/api/news-clips/source": [".tools/yt-dlp"],
+    "/api/news-clips/angles": [".tools/yt-dlp"],
+    "/api/news-clips/analyze": [".tools/yt-dlp"],
+    "/api/news-clips/preview": [".tools/yt-dlp"],
+    "/api/news-clips/render": [".tools/yt-dlp"],
+  },
 }
 
 export default nextConfig

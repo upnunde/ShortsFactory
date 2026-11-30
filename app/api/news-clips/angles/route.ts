@@ -19,7 +19,7 @@ import {
 import { transcribeWithLocalWhisper } from "@/lib/server/news-clips/whisper"
 import { detectAudioSilence } from "@/lib/server/news-clips/vad"
 import { extractVideoSummaryPlan } from "@/lib/server/news-clips/video-summary"
-import { videoSummaryPlanToAngleOptions } from "@/lib/news-clips/video-summary"
+import { videoSummaryPlanToRangeOptions } from "@/lib/news-clips/video-summary"
 import type { IssueAngleContext } from "@/lib/news-clips/issue-angle-context"
 
 export const runtime = "nodejs"
@@ -111,7 +111,7 @@ export async function POST(request: Request) {
   const cacheKey = createHash("sha256")
     .update(
       JSON.stringify({
-        version: "angles-v2-parallel",
+        version: "angles-v3-range-selection",
         productionMode,
         sourceSelectionMode,
         directSource,
@@ -165,10 +165,10 @@ export async function POST(request: Request) {
         }),
         detectedSilencesPromise,
       ])
-      const angles = videoSummaryPlanToAngleOptions(plan, parsedTranscript)
+      const angles = videoSummaryPlanToRangeOptions(plan, parsedTranscript)
       if (angles.length === 0) {
         return NextResponse.json(
-          { message: "전체 영상에서 요약 후보를 찾지 못했습니다." },
+          { message: "전체 영상에서 관련 구간을 찾지 못했습니다." },
           { status: 422 }
         )
       }

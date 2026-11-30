@@ -6,10 +6,12 @@ import { NEWS_SOURCE_ASSEMBLY_MAX_RANGES } from "./source-assembly.ts"
 import { serializeTranscript } from "./transcript.ts"
 import type { TranscriptSegment } from "./types.ts"
 import {
+  buildVideoSummarySelection,
   buildVideoSummaryTranscriptChunks,
   normalizeVideoSummaryPlan,
   videoSummaryPlanIsComplete,
   videoSummaryPlanToAngleOptions,
+  videoSummaryPlanToRangeOptions,
 } from "./video-summary.ts"
 import { extractVideoSummaryPlan } from "../server/news-clips/video-summary.ts"
 
@@ -112,6 +114,47 @@ test("요약 계획을 기존 각도 선택 모델의 ranges로 손실 없이 �
   assert.equal(restored[0]?.estimatedDurationSeconds, 3.2)
   assert.equal(restored[0]?.sourceStart, 0.1)
   assert.equal(restored[0]?.sourceEnd, 10.7)
+})
+
+test("영상 요약 계획을 사용자가 고를 독립 구간 후보로 펼친다", () => {
+  const plan = normalizeVideoSummaryPlan(rawPlan(), transcript, {
+    sourceId: "source-1",
+  })
+  const options = videoSummaryPlanToRangeOptions(plan, transcript)
+
+  assert.ok(options.length >= 4)
+  assert.ok(options.every((option) => option.ranges?.length === 1))
+  assert.equal(options[0]?.ranges?.[0]?.evidence, transcript[0]?.text)
+  assert.equal(options[0]?.sourceStart, options[0]?.ranges?.[0]?.sourceStart)
+})
+
+test("직접 선택한 여러 구간만 원본 시간순 제작값으로 합친다", () => {
+  const plan = normalizeVideoSummaryPlan(rawPlan(), transcript, {
+    sourceId: "source-1",
+  })
+  const options = videoSummaryPlanToRangeOptions(plan, transcript)
+  const chosen = [
+    options[2]?.ranges?.[0]?.id,
+    options[0]?.ranges?.[0]?.id,
+  ].filter((value): value is string => Boolean(value))
+  const selection = buildVideoSummarySelection(options, chosen, transcript)
+
+  assert.equal(selection?.id, "video-summary-selection")
+  assert.equal(selection?.ranges?.length, 2)
+  assert.deepEqual(
+    selection?.ranges?.map((range) => range.id),
+    chosen.toSorted((left, right) => {
+      const leftRange = options
+        .flatMap((option) => option.ranges ?? [])
+        .find((range) => range.id === left)!
+      const rightRange = options
+        .flatMap((option) => option.ranges ?? [])
+        .find((range) => range.id === right)!
+      return leftRange.sourceStart - rightRange.sourceStart
+    })
+  )
+  assert.equal(selection?.ranges?.[0]?.role, "hook")
+  assert.equal(selection?.ranges?.at(-1)?.role, "conclusion")
 })
 
 test("한국어 전체 요약과 3개 후보를 청크 분석 후 복수 구간으로 조립한다", async () => {

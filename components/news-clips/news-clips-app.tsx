@@ -57,6 +57,7 @@ import { sourceCreditInputText } from "@/lib/news-clips/source-credit"
 import { normalizeFinalPlaybackRate } from "@/lib/news-clips/final-playback"
 import { normalizeSourcePlaybackRate } from "@/lib/news-clips/playback"
 import { normalizeNewsMediaMotion } from "@/lib/news-clips/video-fit"
+import { VIDEO_SUMMARY_SELECTION_ID } from "@/lib/news-clips/video-summary"
 import {
   fitTitleToLineLayouts,
   normalizeSubtitleCues,
@@ -246,7 +247,7 @@ export function NewsClipsApp({
               : NEWS_CLIP_STEPS.some((item) => item.id === saved.step)
                 ? (saved.step as NewsClipStep)
                 : "issue"
-          const migratedStep = visibleWorkflowStep(storedStep)
+          const migratedStep = visibleWorkflowStep(storedStep, migratedProject)
           if (sourceMatchesIssue) {
             savedStep = migratedStep
             const storedFurthest = NEWS_CLIP_STEPS.some(
@@ -254,7 +255,10 @@ export function NewsClipsApp({
             )
               ? (saved.furthestStep as NewsClipStep)
               : migratedStep
-            savedFurthestStep = visibleWorkflowStep(storedFurthest)
+            savedFurthestStep = visibleWorkflowStep(
+              storedFurthest,
+              migratedProject
+            )
             savedTranscript = saved.transcriptDraft ?? ""
           } else if (migratedProject.selectedIssue) {
             savedStep = "source"
@@ -432,9 +436,9 @@ export function NewsClipsApp({
     const snapshot = body.snapshot
     const restored = normalizeSavedNewsProject(snapshot.project, profile!.id)
     setProject(restored)
-    const restoredStep = visibleWorkflowStep(snapshot.step)
+    const restoredStep = visibleWorkflowStep(snapshot.step, restored)
     setStep(restoredStep)
-    setFurthestStep(visibleWorkflowStep(snapshot.furthestStep))
+    setFurthestStep(visibleWorkflowStep(snapshot.furthestStep, restored))
     setTranscriptDraft(snapshot.transcriptDraft ?? "")
     setIssueSearch(normalizeNewsIssueSearchState(snapshot.issueSearch))
     setSourceSearch(normalizeNewsSourceSearchState(snapshot.sourceSearch))
@@ -793,9 +797,15 @@ export function NewsClipsApp({
       disabledParts,
       removedRanges,
       keepRanges:
-        keepRanges.length > 0
-          ? keepRanges
-          : [
+        !prepared.reason &&
+        normalizedReportScenes.filter((scene) =>
+          /^buildup2-quote-cut-\d+$/i.test(scene.id)
+        ).length > 1 &&
+        prepared.project.keepRanges.length > 0
+          ? prepared.project.keepRanges
+          : keepRanges.length > 0
+            ? keepRanges
+            : [
               {
                 sourceStart: candidate.sourceStart,
                 sourceEnd: candidate.sourceEnd,
@@ -2106,7 +2116,10 @@ export function NewsClipsApp({
       source: nextSource,
       transcript: body.transcript ?? [],
       detectedSilences: body.detectedSilences ?? [],
-      angleOptions: normalizeAngleOptions(body.angles),
+      angleOptions: normalizeAngleOptions(body.angles, {
+        maxOptions:
+          sourceProject.sourceSelectionMode === "video-summary" ? 20 : 10,
+      }),
       selectedAngleId: "",
       sourceOverview: body.sourceOverview?.trim() ?? "",
     }))
@@ -2127,6 +2140,9 @@ export function NewsClipsApp({
     const signal = controller.signal
     const selectedIssue = project.selectedIssue
     const directSource = selectedIssue?.directSource === true
+    const isVideoSummarySelection =
+      project.sourceSelectionMode === "video-summary" &&
+      angle.id === VIDEO_SUMMARY_SELECTION_ID
     const progressKey = `select-angle:${angle.id}:script`
     const runId = crypto.randomUUID()
     updateOperationProgress(progressKey, runId, 1)
@@ -2135,16 +2151,23 @@ export function NewsClipsApp({
     )
     // 2번 카드에 보인 구간이 실제 선택값이다. 저장돼 있던 각도 시간으로
     // 되돌리면 3번 본문이 그 화면보다 뒤에서 시작한다.
-    const selectedAngleOptions = project.angleOptions.map((item) =>
-      item.id === angle.id
-        ? {
-            ...item,
-            sourceStart: angle.sourceStart,
-            sourceEnd: angle.sourceEnd,
-            ...(angle.ranges ? { ranges: angle.ranges } : {}),
-          }
-        : item
-    )
+    const selectedAngleOptions = isVideoSummarySelection
+      ? [
+          ...project.angleOptions.filter(
+            (item) => item.id !== VIDEO_SUMMARY_SELECTION_ID
+          ),
+          angle,
+        ]
+      : project.angleOptions.map((item) =>
+          item.id === angle.id
+            ? {
+                ...item,
+                sourceStart: angle.sourceStart,
+                sourceEnd: angle.sourceEnd,
+                ...(angle.ranges ? { ranges: angle.ranges } : {}),
+              }
+            : item
+        )
     setProject((current) => ({
       ...current,
       selectedAngleId: angle.id,
@@ -2233,9 +2256,23 @@ export function NewsClipsApp({
       }
       setProject(nextProject)
       prewarmReportVisualAssets(nextProject)
-      updateOperationProgress(progressKey, runId, 100)
       if (signal.aborted) return
-      advanceStep("script")
+      if (isVideoSummarySelection) {
+        updateOperationProgress(progressKey, runId, 80)
+        const previewCreated = await generatePreview(nextProject, true, {
+          busyKey: progressKey,
+          note: "선택한 구간만 이어서 영상 초안을 만드는 중입니다.",
+          clearBusy: false,
+          signal,
+          part: "all",
+        })
+        if (signal.aborted || !previewCreated) return
+        updateOperationProgress(progressKey, runId, 100)
+        advanceStep("preview")
+      } else {
+        updateOperationProgress(progressKey, runId, 100)
+        advanceStep("script")
+      }
     } catch (error) {
       if (signal.aborted) return
       setNote(
@@ -2358,9 +2395,9 @@ export function NewsClipsApp({
               </ListBox>
             </Select.Popover>
           </Select>
-          {visibleNewsClipSteps().map((item, index) => {
+          {visibleNewsClipSteps(project).map((item, index) => {
             const completed = stepIndex(item.id) < stepIndex(furthestStep)
-            const activeStep = visibleWorkflowStep(step)
+            const activeStep = visibleWorkflowStep(step, project)
             const stepLabel =
               project.productionMode === "report"
                 ? reportStepLabel(item.id)
@@ -2467,7 +2504,12 @@ export function NewsClipsApp({
             onRetry={(focus) => void retryAngles(focus)}
             onChoose={(angle) => void runSelectedAngle(angle)}
             onCancelSelection={cancelSelectedAngle}
-            progress={operationProgressPercent(operationProgress, busy)}
+            progress={
+              busy.startsWith(`select-angle:${VIDEO_SUMMARY_SELECTION_ID}`) &&
+              previewProgress !== null
+                ? previewProgress
+                : operationProgressPercent(operationProgress, busy)
+            }
             historySave={historySaveProps}
           />
         ) : step === "issue" || step === "source" ? (
@@ -3483,7 +3525,9 @@ function normalizeSavedNewsProject(
     supportingSources: Array.isArray(saved.supportingSources)
       ? saved.supportingSources
       : [],
-    angleOptions: normalizeAngleOptions(saved.angleOptions),
+    angleOptions: normalizeAngleOptions(saved.angleOptions, {
+      maxOptions: sourceSelectionMode === "video-summary" ? 20 : 10,
+    }),
     selectedAngleId:
       typeof saved.selectedAngleId === "string" ? saved.selectedAngleId : "",
     reportScript,
@@ -3658,16 +3702,36 @@ function nextReviewStep(step: NewsClipStep): NewsClipStep {
   return "final"
 }
 
-function visibleNewsClipSteps() {
-  return NEWS_CLIP_STEPS.filter(
-    (item) => item.id !== "source" && item.id !== "direction"
-  )
+function visibleNewsClipSteps(
+  project: Pick<NewsClipProject, "productionMode" | "sourceSelectionMode">
+) {
+  return NEWS_CLIP_STEPS.filter((item) => {
+    if (item.id === "source" || item.id === "direction") return false
+    return !(
+      item.id === "script" &&
+      project.productionMode === "buildup2" &&
+      project.sourceSelectionMode === "video-summary"
+    )
+  })
 }
 
-function visibleWorkflowStep(step: NewsClipStep): NewsClipStep {
+function visibleWorkflowStep(
+  step: NewsClipStep,
+  project?: Pick<
+    NewsClipProject,
+    "productionMode" | "sourceSelectionMode"
+  >
+): NewsClipStep {
   if (step === "direction") return "preview"
   // 원본 선택은 이슈 단계 안의 내부 과정으로만 두고 사이드바에는 노출하지 않는다.
   if (step === "source") return "issue"
+  if (
+    step === "script" &&
+    project?.productionMode === "buildup2" &&
+    project.sourceSelectionMode === "video-summary"
+  ) {
+    return "preview"
+  }
   return step
 }
 

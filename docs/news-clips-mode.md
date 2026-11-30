@@ -45,7 +45,8 @@ WHISPER_BIN=whisper
 WHISPER_MODEL=small
 
 # 승인한 YouTube 원본과 제공 자막을 한 번만 저장
-# 미설정 시 프로젝트 내부 .tools/yt-dlp를 우선 사용
+# npm install이 프로젝트 내부 .tools/yt-dlp를 자동 설치함
+# 직접 관리하는 실행 파일을 쓸 때만 다음 환경변수로 덮어쓰기
 YTDLP_BIN=yt-dlp
 ```
 

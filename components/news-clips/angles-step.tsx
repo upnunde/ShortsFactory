@@ -24,6 +24,11 @@ import {
   type NewsAngleOption,
 } from "@/lib/news-clips/angles"
 import { snapSourceRangeToCompleteUtterance } from "@/lib/news-clips/speech-bounds"
+import { NEWS_SOURCE_ASSEMBLY_MAX_RANGES } from "@/lib/news-clips/source-assembly"
+import {
+  buildVideoSummarySelection,
+  VIDEO_SUMMARY_SELECTION_ID,
+} from "@/lib/news-clips/video-summary"
 import type {
   NewsClipProductionMode,
   NewsSourceSelectionMode,
@@ -67,6 +72,10 @@ export function NewsClipAnglesStep({
 }) {
   const videoRef = useRef<HTMLVideoElement>(null)
   const [focus, setFocus] = useState("")
+  const [rangeSelection, setRangeSelection] = useState<{
+    key: string
+    ids: string[]
+  }>({ key: "", ids: [] })
   const [previewRange, setPreviewRange] = useState<{
     angleId: string
     rangeId: string
@@ -74,12 +83,48 @@ export function NewsClipAnglesStep({
     end: number
   } | null>(null)
   const isVideoSummary = sourceSelectionMode === "video-summary"
-  const completedAngles = angles.map((angle) =>
+  const summarySelection = angles.find(
+    (angle) => angle.id === VIDEO_SUMMARY_SELECTION_ID
+  )
+  const candidateAngles = isVideoSummary
+    ? angles.filter((angle) => angle.id !== VIDEO_SUMMARY_SELECTION_ID)
+    : angles
+  const rangeSelectionKey = `${sourceId}:${selectedAngleId}:${sourceOverview}:${candidateAngles
+    .map((angle) => angle.id)
+    .join("|")}`
+  const selectedRangeIds =
+    rangeSelection.key === rangeSelectionKey
+      ? rangeSelection.ids
+      : selectedAngleId === VIDEO_SUMMARY_SELECTION_ID
+        ? (summarySelection?.ranges ?? []).map((range) => range.id)
+        : []
+  const completedAngles = candidateAngles.map((angle) =>
     isVideoSummary
       ? completeSummaryAngleForTranscript(angle, transcript)
       : completeAngleForTranscript(angle, transcript)
   )
+  const selectedSummary = isVideoSummary
+    ? buildVideoSummarySelection(
+        completedAngles,
+        selectedRangeIds,
+        transcript
+      )
+    : null
+  const selectionBusy = busyMatches(
+    busy,
+    `select-angle:${VIDEO_SUMMARY_SELECTION_ID}`
+  )
   const analyzing = completedAngles.length === 0 && busy !== ""
+
+  function toggleSummaryRange(rangeId: string) {
+    if (busy) return
+    const ids = selectedRangeIds.includes(rangeId)
+      ? selectedRangeIds.filter((id) => id !== rangeId)
+      : selectedRangeIds.length >= NEWS_SOURCE_ASSEMBLY_MAX_RANGES
+        ? selectedRangeIds
+        : [...selectedRangeIds, rangeId]
+    setRangeSelection({ key: rangeSelectionKey, ids })
+  }
   return (
     <div className="flex min-h-0 w-full flex-1 flex-col overflow-hidden">
       <header className={stepHeaderClassName}>
@@ -88,7 +133,7 @@ export function NewsClipAnglesStep({
           {productionMode === "report"
             ? "핵심 주제 선택"
             : isVideoSummary
-              ? "영상 요약 후보"
+              ? "관련 구간 선택"
               : "핵심 내용 확인"}
         </h2>
         <div className={stepHeaderActionsClassName}>
@@ -121,16 +166,20 @@ export function NewsClipAnglesStep({
 
         <Card>
           <Card.Header className="flex-row items-center justify-between gap-4 border-b border-separator pb-4">
-            <Card.Title>원하는 핵심 내용</Card.Title>
+            <Card.Title>
+              {isVideoSummary ? "분석 기준" : "원하는 핵심 내용"}
+            </Card.Title>
             <Button
               className="shrink-0"
-              isDisabled={!focus.trim() || Boolean(busy)}
+              isDisabled={
+                (!isVideoSummary && !focus.trim()) || Boolean(busy)
+              }
               onPress={() => onRetry(focus.trim())}
             >
               <LoadingButtonLabel
                 loading={busyMatches(busy, "angles")}
-                label="다시 요약"
-                loadingLabel="요약 중"
+                label={isVideoSummary ? "관련 구간 다시 찾기" : "다시 요약"}
+                loadingLabel={isVideoSummary ? "구간 찾는 중" : "요약 중"}
                 progress={progress}
               />
             </Button>
@@ -143,7 +192,7 @@ export function NewsClipAnglesStep({
               maxLength={300}
               placeholder={
                 isVideoSummary
-                  ? "예: 예산 모순, 현장 피해, 후속 조치"
+                  ? "비워두면 영상 제목 기준 · 예: 예산 모순, 현장 피해"
                   : "예: 예산 낭비, 재정 부담, 정책의 모순"
               }
               onChange={(event) => setFocus(event.currentTarget.value)}
@@ -166,6 +215,19 @@ export function NewsClipAnglesStep({
         ) : null}
 
         <Card>
+          {isVideoSummary ? (
+            <Card.Header className="flex-row items-center justify-between gap-4 border-b border-separator pb-4">
+              <div>
+                <Card.Title>영상 제목·분석 기준과 관련된 구간</Card.Title>
+                <p className="mt-1 text-sm text-muted">
+                  필요한 구간을 여러 개 고르면 원본 시간순으로 이어서 제작해.
+                </p>
+              </div>
+              <span className="shrink-0 text-sm text-muted tabular-nums">
+                {selectedRangeIds.length}/{NEWS_SOURCE_ASSEMBLY_MAX_RANGES}개 선택
+              </span>
+            </Card.Header>
+          ) : null}
           <Card.Content
             className={`grid gap-3 pt-4 ${isVideoSummary ? "grid-cols-1" : "md:grid-cols-2"}`}
           >
@@ -203,7 +265,10 @@ export function NewsClipAnglesStep({
                   </div>
                 ))
               : completedAngles.map((angle, index) => {
-                  const active = selectedAngleId === angle.id
+                  const summaryRangeId = angle.ranges?.[0]?.id ?? angle.id
+                  const active = isVideoSummary
+                    ? selectedRangeIds.includes(summaryRangeId)
+                    : selectedAngleId === angle.id
                   const angleBusy = busyMatches(
                     busy,
                     `select-angle:${angle.id}`
@@ -235,7 +300,7 @@ export function NewsClipAnglesStep({
                         <section className="mt-4 border-t border-separator pt-4">
                           <div className="flex items-center justify-between gap-3">
                             <h3 className="text-sm font-semibold">
-                              조립할 핵심 구간
+                              관련 구간
                             </h3>
                             <span className="shrink-0 text-xs text-muted tabular-nums">
                               {summaryRanges.length}개 · 약{" "}
@@ -353,32 +418,70 @@ export function NewsClipAnglesStep({
                         </p>
                       ) : null}
                       <div className="mt-4 flex justify-end">
-                        <Button
-                          size="sm"
-                          variant={active ? "outline" : "primary"}
-                          isDisabled={Boolean(busy) && !angleBusy}
-                          onPress={() =>
-                            angleBusy ? onCancelSelection() : onChoose(angle)
-                          }
-                        >
-                          <LoadingButtonLabel
-                            loading={angleBusy}
-                            label={
-                              active
-                                ? "다시 시도"
-                                : isVideoSummary
-                                  ? "이 요약으로 만들기"
-                                  : "선택"
+                        {isVideoSummary ? (
+                          <Button
+                            size="sm"
+                            variant={active ? "outline" : "primary"}
+                            isDisabled={
+                              Boolean(busy) ||
+                              (!active &&
+                                selectedRangeIds.length >=
+                                  NEWS_SOURCE_ASSEMBLY_MAX_RANGES)
                             }
-                            loadingLabel="준비 중 · 취소"
-                            progress={angleBusy ? progress : null}
-                          />
-                        </Button>
+                            onPress={() => toggleSummaryRange(summaryRangeId)}
+                          >
+                            {active ? "선택 해제" : "구간 선택"}
+                          </Button>
+                        ) : (
+                          <Button
+                            size="sm"
+                            variant={active ? "outline" : "primary"}
+                            isDisabled={Boolean(busy) && !angleBusy}
+                            onPress={() =>
+                              angleBusy ? onCancelSelection() : onChoose(angle)
+                            }
+                          >
+                            <LoadingButtonLabel
+                              loading={angleBusy}
+                              label={active ? "다시 시도" : "선택"}
+                              loadingLabel="준비 중 · 취소"
+                              progress={angleBusy ? progress : null}
+                            />
+                          </Button>
+                        )}
                       </div>
                     </div>
                   )
                 })}
           </Card.Content>
+          {isVideoSummary && completedAngles.length > 0 ? (
+            <Card.Footer className="flex-row items-center justify-between gap-4 border-t border-separator pt-4">
+              <p className="text-sm text-muted">
+                {selectedSummary
+                  ? `${selectedRangeIds.length}개 · 약 ${formatDuration(
+                      selectedSummary.estimatedDurationSeconds ?? 0
+                    )}`
+                  : "제작할 구간을 하나 이상 선택해."}
+              </p>
+              <Button
+                isDisabled={
+                  !selectedSummary || (Boolean(busy) && !selectionBusy)
+                }
+                onPress={() =>
+                  selectionBusy
+                    ? onCancelSelection()
+                    : selectedSummary && onChoose(selectedSummary)
+                }
+              >
+                <LoadingButtonLabel
+                  loading={selectionBusy}
+                  label="선택한 구간으로 영상 만들기"
+                  loadingLabel="영상 만드는 중 · 취소"
+                  progress={selectionBusy ? progress : null}
+                />
+              </Button>
+            </Card.Footer>
+          ) : null}
         </Card>
         </div>
       </div>

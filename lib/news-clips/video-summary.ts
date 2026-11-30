@@ -1,8 +1,14 @@
 import { isPrimarilyKorean } from "./language.ts"
 import { snapSourceRangeToCompleteUtterance } from "./speech-bounds.ts"
-import { fallbackColdOpenForAngle, type NewsAngleOption } from "./angles.ts"
+import {
+  fallbackColdOpenForAngle,
+  type NewsAngleOption,
+  type NewsAngleSourceRange,
+} from "./angles.ts"
 import { NEWS_SOURCE_ASSEMBLY_MAX_RANGES } from "./source-assembly.ts"
 import type { TranscriptSegment } from "./types.ts"
+
+export const VIDEO_SUMMARY_SELECTION_ID = "video-summary-selection"
 
 export type VideoSummaryRangeRole =
   "hook" | "context" | "evidence" | "conclusion"
@@ -191,6 +197,129 @@ export function videoSummaryPlanToAngleOptions(
       estimatedDurationSeconds: topic.estimatedDurationSeconds,
     }
   })
+}
+
+/**
+ * 영상 요약형 2번 화면에서 사용자가 직접 고를 수 있도록, AI가 묶어 둔
+ * 주제별 구성을 다시 독립된 원본 구간 후보로 펼친다.
+ */
+export function videoSummaryPlanToRangeOptions(
+  plan: VideoSummaryPlan,
+  transcript: TranscriptSegment[] = []
+): NewsAngleOption[] {
+  const seen = new Set<string>()
+  const options: NewsAngleOption[] = []
+
+  for (const topic of plan.topics) {
+    for (const range of topic.sourceRanges) {
+      const timeKey = `${range.sourceStart.toFixed(2)}:${range.sourceEnd.toFixed(2)}`
+      if (seen.has(range.id) || seen.has(timeKey)) continue
+      seen.add(range.id)
+      seen.add(timeKey)
+      const sourceRange: NewsAngleSourceRange = {
+        id: range.id,
+        label: range.label,
+        summary: range.summary,
+        evidence: range.evidence,
+        sourceStart: range.sourceStart,
+        sourceEnd: range.sourceEnd,
+        role: range.role,
+      }
+      const coldOpen = fallbackColdOpenForAngle(sourceRange, transcript)
+      options.push({
+        id: `video-summary-range-${range.id}`,
+        title: range.label || topic.title,
+        summary: range.summary || topic.summary,
+        keywords: [...topic.keywords],
+        evidence: range.evidence,
+        sourceStart: range.sourceStart,
+        sourceEnd: range.sourceEnd,
+        ranges: [sourceRange],
+        estimatedDurationSeconds: range.sourceEnd - range.sourceStart,
+        ...(coldOpen ? { coldOpen } : {}),
+      })
+      if (options.length >= NEWS_SOURCE_ASSEMBLY_MAX_RANGES) return options
+    }
+  }
+
+  return options
+}
+
+/** 사용자가 체크한 독립 구간들을 원본 시간순의 한 제작 선택값으로 합친다. */
+export function buildVideoSummarySelection(
+  options: NewsAngleOption[],
+  selectedRangeIds: string[],
+  transcript: TranscriptSegment[] = []
+): NewsAngleOption | null {
+  const selected = new Set(selectedRangeIds)
+  const seen = new Set<string>()
+  const ranges = options
+    .flatMap((option) => option.ranges ?? [])
+    .filter((range) => selected.has(range.id))
+    .filter((range) => {
+      const key = `${range.sourceStart.toFixed(2)}:${range.sourceEnd.toFixed(2)}`
+      if (seen.has(range.id) || seen.has(key)) return false
+      seen.add(range.id)
+      seen.add(key)
+      return true
+    })
+    .toSorted(
+      (left, right) =>
+        left.sourceStart - right.sourceStart || left.sourceEnd - right.sourceEnd
+    )
+    .slice(0, NEWS_SOURCE_ASSEMBLY_MAX_RANGES)
+    .map((range, index, all) => ({
+      ...range,
+      role:
+        index === 0
+          ? ("hook" as const)
+          : index === all.length - 1
+            ? ("conclusion" as const)
+            : ("evidence" as const),
+    }))
+  const first = ranges[0]
+  const last = ranges.at(-1)
+  if (!first || !last) return null
+
+  const selectedOptions = options.filter((option) =>
+    (option.ranges ?? []).some((range) => selected.has(range.id))
+  )
+  const title =
+    selectedOptions[0]?.title || first.label || "선택한 영상 핵심 구간"
+  const summary = selectedOptions
+    .map((option) => option.summary.trim())
+    .filter(Boolean)
+    .filter((value, index, all) => all.indexOf(value) === index)
+    .join(" ")
+  const keywords = selectedOptions
+    .flatMap((option) => option.keywords)
+    .filter(Boolean)
+    .filter((value, index, all) => all.indexOf(value) === index)
+    .slice(0, 8)
+  const coldOpen = fallbackColdOpenForAngle(first, transcript)
+
+  return {
+    id: VIDEO_SUMMARY_SELECTION_ID,
+    title,
+    summary: summary.slice(0, 420) || first.summary || first.evidence,
+    keywords,
+    evidence: ranges
+      .map((range) => range.evidence)
+      .filter(Boolean)
+      .join("\n\n")
+      .slice(0, 1_200),
+    sourceStart: first.sourceStart,
+    sourceEnd: last.sourceEnd,
+    ranges,
+    estimatedDurationSeconds:
+      Math.round(
+        ranges.reduce(
+          (total, range) => total + range.sourceEnd - range.sourceStart,
+          0
+        ) * 100
+      ) / 100,
+    ...(coldOpen ? { coldOpen } : {}),
+  }
 }
 
 /** 전체 전사를 누락 없이 AI 분석용 청크로 나눈다. */

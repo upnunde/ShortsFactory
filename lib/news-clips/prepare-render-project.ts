@@ -38,9 +38,11 @@ import {
 } from "./text-layout.ts"
 import { normalizeTranscriptCalendarDates } from "./transcript.ts"
 import type {
+  KeepRange,
   NewsClipProject,
   NewsClipSettings,
   NewsReportScene,
+  RemovedRange,
 } from "./types.ts"
 
 type PrepareSettings = Pick<
@@ -105,6 +107,10 @@ export function prepareRenderProject(
       )
     : null
   const canonicalBuildupRange = lockedBuildupRange ?? candidateBuildupRange
+  // 영상 요약형처럼 이미 떨어진 구간이 장면으로 나뉘어 있으면 첫·끝으로
+  // 한 덩어리로 합치지 않는다. 사이 영상은 장면에 없으므로 재생되지 않는다.
+  const preserveDiscreteQuoteCuts =
+    quoteCutScenes(project.reportScenes).length > 1
   let keepRanges = project.keepRanges
   let reportScenes =
     project.productionMode === "report"
@@ -120,7 +126,7 @@ export function prepareRenderProject(
               : reportSceneVisualMode(scene),
           visual: "source" as const,
         }))
-      : options.lockTimeline
+      : options.lockTimeline || preserveDiscreteQuoteCuts
         ? project.reportScenes.map((scene) => ({ ...scene }))
         : normalizeQuoteScenes(
             collapseBuildup2HighlightCuts(project.reportScenes),
@@ -180,7 +186,35 @@ export function prepareRenderProject(
       }
     })
   }
-  if (project.productionMode === "buildup2" && hasManualCutHistory) {
+  if (
+    project.productionMode === "buildup2" &&
+    preserveDiscreteQuoteCuts &&
+    !options.lockTimeline
+  ) {
+    const cuts = quoteCutScenes(reportScenes)
+    const first = cuts[0]
+    const last = cuts.at(-1)
+    if (first && last) {
+      const cutPlan = applyBuildupBodyCuts(
+        reportScenes,
+        { start: first.sourceStart, end: last.sourceEnd },
+        [
+          ...gapsBetweenQuoteCuts(cuts),
+          ...manualCutsInsideQuote(project.removedRanges, cuts),
+        ],
+        {
+          primarySourceId,
+          templates: project.reportScenes,
+        }
+      )
+      if (!cutPlan.reason) {
+        reportScenes = cutPlan.scenes
+        keepRanges = cutPlan.keepRanges
+      } else {
+        keepRanges = keepRangesFromQuoteCuts(cuts)
+      }
+    }
+  } else if (project.productionMode === "buildup2" && hasManualCutHistory) {
     const quote = reportScenes.find(
       (scene) =>
         scene.id === "buildup2-quote" ||
@@ -399,6 +433,72 @@ export function rebuildSubtitlesAfterSceneEdit(
   settings: PrepareSettings
 ) {
   return prepareRenderProject({ ...project, reportScenes }, settings)
+}
+
+function quoteCutScenes(scenes: NewsReportScene[]) {
+  return scenes
+    .filter(
+      (scene) =>
+        /^buildup2-quote-cut-\d+$/i.test(scene.id) &&
+        Number.isFinite(scene.sourceStart) &&
+        Number.isFinite(scene.sourceEnd) &&
+        scene.sourceEnd > scene.sourceStart
+    )
+    .toSorted(
+      (left, right) =>
+        left.sourceStart - right.sourceStart || left.sourceEnd - right.sourceEnd
+    )
+}
+
+function gapsBetweenQuoteCuts(cuts: NewsReportScene[]): RemovedRange[] {
+  const gaps: RemovedRange[] = []
+  for (let index = 0; index < cuts.length - 1; index += 1) {
+    const left = cuts[index]
+    const right = cuts[index + 1]
+    if (!left || !right || right.sourceStart <= left.sourceEnd + 0.08) continue
+    gaps.push({
+      id: `summary-gap-${index + 1}`,
+      start: left.sourceEnd,
+      end: right.sourceStart,
+      reason: "manual",
+      restored: false,
+    })
+  }
+  return gaps
+}
+
+function manualCutsInsideQuote(
+  removedRanges: RemovedRange[],
+  cuts: NewsReportScene[]
+) {
+  return removedRanges.filter((range) => {
+    if (range.reason !== "manual" || range.restored) return false
+    const length = range.end - range.start
+    if (!Number.isFinite(length) || length <= 0) return false
+    return cuts.some((cut) => {
+      const cutLength = cut.sourceEnd - cut.sourceStart
+      return (
+        range.start >= cut.sourceStart - 0.02 &&
+        range.end <= cut.sourceEnd + 0.02 &&
+        length < cutLength - 0.05
+      )
+    })
+  })
+}
+
+function keepRangesFromQuoteCuts(cuts: NewsReportScene[]): KeepRange[] {
+  let cursor = 0
+  return cuts.map((cut) => {
+    const duration = cut.sourceEnd - cut.sourceStart
+    const keep = {
+      sourceStart: cut.sourceStart,
+      sourceEnd: cut.sourceEnd,
+      outputStart: cursor,
+      outputEnd: cursor + duration,
+    }
+    cursor += duration
+    return keep
+  })
 }
 
 function lockSceneSources(scenes: NewsReportScene[], primarySourceId: string) {

@@ -619,7 +619,9 @@ export function NewsClipSourceStep({
                 </div>
                 <label className="flex flex-col gap-2">
                   <span className="text-sm font-medium">
-                    주요 키워드 · 문장
+                    {isVideoSummary
+                      ? "분석 기준 키워드 · 문장 (선택)"
+                      : "주요 키워드 · 문장"}
                   </span>
                   <textarea
                     rows={2}
@@ -628,7 +630,7 @@ export function NewsClipSourceStep({
                     aria-label="주요 키워드 또는 문장"
                     placeholder={
                       isVideoSummary
-                        ? "예: 예산 모순, 현장 피해, 후속 조치"
+                        ? "비워두면 영상 제목 기준 · 예: 예산 모순, 현장 피해"
                         : "예: 이 발언의 핵심 주장, 예산 낭비 근거"
                     }
                     onChange={(event) =>

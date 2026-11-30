@@ -290,8 +290,15 @@ function openingNeedsContext(text: string) {
   return (!text.includes(" ") || compact.length <= 14) && !hasExplicitSubject
 }
 
-export function normalizeAngleOptions(value: unknown): NewsAngleOption[] {
+export function normalizeAngleOptions(
+  value: unknown,
+  options: { maxOptions?: number } = {}
+): NewsAngleOption[] {
   if (!Array.isArray(value)) return []
+  const maxOptions = Math.max(
+    1,
+    Math.min(32, Math.floor(options.maxOptions ?? 10))
+  )
   return value
     .flatMap((item, index) => {
       if (!item || typeof item !== "object") return []
@@ -365,7 +372,7 @@ export function normalizeAngleOptions(value: unknown): NewsAngleOption[] {
         } satisfies NewsAngleOption,
       ]
     })
-    .slice(0, 10)
+    .slice(0, maxOptions)
 }
 
 function normalizeAngleRanges(value: unknown): NewsAngleSourceRange[] {

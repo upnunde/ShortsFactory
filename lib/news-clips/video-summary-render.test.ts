@@ -195,6 +195,168 @@ test("영상 요약형의 떨어진 핵심 구간은 분석 결과부터 렌더 
   )
 })
 
+test("삭제 기록이 없어도 영상 요약형의 사이 구간은 본문에 들어가지 않는다", () => {
+  const base = freshNewsClipProject("news-channel-30cfb65e")
+  const prepared = prepareRenderProject(
+    {
+      ...base,
+      productionMode: "buildup2",
+      sourceSelectionMode: "video-summary",
+      source: {
+        id: "source-1",
+        kind: "youtube",
+        title: "전체 토론 영상",
+        channel: "테스트 채널",
+        publishedAt: "",
+        durationSeconds: 32,
+        viewCount: 0,
+        originalUrl: "https://example.com/watch?v=source-1",
+        summary: "",
+        localFile: "/tmp/source-1.mp4",
+        approved: true,
+        requiresUpload: false,
+        commentCount: 0,
+        searchMetrics: null,
+      },
+      transcript,
+      title: "정책 논란\n책임은 누구에게",
+      titleOptions: ["정책 논란\n책임은 누구에게"],
+      angleOptions: [
+        {
+          id: "video-summary-selection",
+          title: "정책 책임 요약",
+          summary: "세 핵심 발언만 남긴다.",
+          keywords: ["정책"],
+          evidence: "선택한 세 발언",
+          sourceStart: 0,
+          sourceEnd: 32,
+          ranges: [],
+        },
+      ],
+      selectedAngleId: "video-summary-selection",
+      candidates: [
+        {
+          id: "candidate-1",
+          sourceStart: 0,
+          sourceEnd: 32,
+          estimatedFinalSeconds: 12,
+          reason: "선택한 요약 구간",
+          preview: "세 발언",
+          contextRisk: "low",
+          scores: {
+            audienceFit: 80,
+            timeliness: 80,
+            hook: 80,
+            specificity: 80,
+            standalone: 80,
+            contextIntegrity: 80,
+            mediaQuality: 80,
+            total: 80,
+          },
+          titleOptions: ["정책 책임 요약"],
+        },
+      ],
+      selectedCandidateId: "candidate-1",
+      reportScript: "세 발언만 들어봐.\n어떻게 생각해?\n댓글로 남겨줘.",
+      reportScenes: [
+        {
+          id: "buildup2-lead",
+          narration: "세 발언만 들어봐.",
+          visual: "source",
+          sourceId: "source-1",
+          sourceStart: 0,
+          sourceEnd: 3,
+        },
+        {
+          id: "buildup2-quote-cut-1",
+          narration: "",
+          part: "body",
+          audioMode: "original",
+          visualMode: "quote",
+          visual: "quote",
+          sourceId: "source-1",
+          sourceStart: 0,
+          sourceEnd: 4,
+        },
+        {
+          id: "buildup2-quote-cut-2",
+          narration: "",
+          part: "body",
+          audioMode: "original",
+          visualMode: "quote",
+          visual: "quote",
+          sourceId: "source-1",
+          sourceStart: 12,
+          sourceEnd: 16,
+        },
+        {
+          id: "buildup2-quote-cut-3",
+          narration: "",
+          part: "body",
+          audioMode: "original",
+          visualMode: "quote",
+          visual: "quote",
+          sourceId: "source-1",
+          sourceStart: 28,
+          sourceEnd: 32,
+        },
+        {
+          id: "end-cta",
+          narration: "어떻게 생각해?\n댓글로 남겨줘.",
+          visual: "source",
+          sourceId: "source-1",
+          sourceStart: 28,
+          sourceEnd: 32,
+        },
+      ],
+      removedRanges: [],
+      keepRanges: [
+        {
+          sourceStart: 0,
+          sourceEnd: 32,
+          outputStart: 0,
+          outputEnd: 32,
+        },
+      ],
+      subtitles: [],
+      subtitleTimingsLocked: false,
+    },
+    defaultNewsClipSettings,
+    { rebuildSubtitles: true }
+  )
+
+  assert.equal(prepared.reason, "")
+  assert.deepEqual(
+    prepared.project.reportScenes
+      .filter((scene) => scene.id.startsWith("buildup2-quote-cut-"))
+      .map(({ sourceStart, sourceEnd }) => ({ sourceStart, sourceEnd })),
+    [
+      { sourceStart: 0, sourceEnd: 4 },
+      { sourceStart: 12, sourceEnd: 16 },
+      { sourceStart: 28, sourceEnd: 32 },
+    ]
+  )
+  assert.deepEqual(
+    prepared.project.keepRanges.map(({ sourceStart, sourceEnd }) => ({
+      sourceStart,
+      sourceEnd,
+    })),
+    [
+      { sourceStart: 0, sourceEnd: 4 },
+      { sourceStart: 12, sourceEnd: 16 },
+      { sourceStart: 28, sourceEnd: 32 },
+    ]
+  )
+  const bodyText = prepared.project.subtitles
+    .filter((caption) => caption.sceneId?.startsWith("buildup2-quote-cut-"))
+    .map((caption) => caption.text)
+    .join(" ")
+  assert.doesNotMatch(
+    bodyText,
+    /사용하지 않는다|직접 관련이 없다|중간 토론|반복 설명/
+  )
+})
+
 function segment(id: string, start: number, end: number, text: string) {
   return {
     id,
