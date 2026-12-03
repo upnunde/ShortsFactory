@@ -1906,7 +1906,6 @@ export function NewsClipsApp({
   ) {
     const selectedIssue = directSourceIssue(source)
     // 관련 자료는 핵심 내용 분석에 필수가 아니므로 동시에 검색한다.
-    // 검색이 느려도 2번 핵심 내용 화면은 먼저 열린다.
     const relatedResultsPromise =
       project.productionMode === "report" && selectedIssue.searchQuery
         ? fetch(
@@ -1942,7 +1941,9 @@ export function NewsClipsApp({
       status: "complete",
     })
     setProject(sourceProject)
-    advanceStep("angles")
+    if (sourceProject.sourceSelectionMode !== "video-summary") {
+      advanceStep("angles")
+    }
     void relatedResultsPromise.then((relatedResults) => {
       if (!relatedResults.length) return
       setSourceSearch((current) =>
@@ -1962,7 +1963,11 @@ export function NewsClipsApp({
       })
     })
     setBusy(sourceLabel === "파일" ? "file-source:script" : "url-source:script")
-    setNote("영상 확인을 마쳤습니다. 핵심 내용을 정리하고 있습니다.")
+    setNote(
+      sourceProject.sourceSelectionMode === "video-summary"
+        ? "전체 영상을 분석해 가장 중요한 내용으로 초안을 만드는 중입니다."
+        : "영상 확인을 마쳤습니다. 핵심 내용을 정리하고 있습니다."
+    )
     try {
       await loadAnglesForSource(
         sourceProject,
@@ -1972,8 +1977,7 @@ export function NewsClipsApp({
         focus.trim().slice(0, 300)
       )
     } catch (error) {
-      // 영상은 받았지만 핵심 분석이 실패하면 2번에 빈 후보만 남지 않게
-      // 1번으로 되돌리고 원인을 보여 준다.
+      // 자동 분석·초안이 실패하면 1번으로 되돌리고 원인을 보여 준다.
       setStep("issue")
       setFurthestStep("issue")
       throw error
@@ -2106,42 +2110,65 @@ export function NewsClipsApp({
       channel: body.sourceChannel?.trim() || source.channel,
       title: body.sourceTitle?.trim() || source.title,
     }
-    setProject((current) => ({
+    const angleOptions = normalizeAngleOptions(body.angles, {
+      maxOptions:
+        sourceProject.sourceSelectionMode === "video-summary" ? 20 : 10,
+    })
+    const nextProject: NewsClipProject = {
       ...sourceProject,
+      source: nextSource,
+      transcript: body.transcript ?? [],
+      detectedSilences: body.detectedSilences ?? [],
+      angleOptions,
+      selectedAngleId: "",
+      sourceOverview: body.sourceOverview?.trim() ?? "",
+    }
+    setProject((current) => ({
+      ...nextProject,
       supportingSources:
         current.source?.id === source.id &&
         current.sourceIssueId === sourceProject.sourceIssueId
           ? current.supportingSources
           : sourceProject.supportingSources,
-      source: nextSource,
-      transcript: body.transcript ?? [],
-      detectedSilences: body.detectedSilences ?? [],
-      angleOptions: normalizeAngleOptions(body.angles, {
-        maxOptions:
-          sourceProject.sourceSelectionMode === "video-summary" ? 20 : 10,
-      }),
-      selectedAngleId: "",
-      sourceOverview: body.sourceOverview?.trim() ?? "",
     }))
     setTranscriptDraft("")
+    if (sourceProject.sourceSelectionMode === "video-summary") {
+      const automaticSelection = angleOptions.find(
+        (angle) => angle.id === VIDEO_SUMMARY_SELECTION_ID
+      )
+      if (!automaticSelection) {
+        throw new Error("자동 핵심 구간을 결정하지 못했습니다.")
+      }
+      const completed = await runSelectedAngle(
+        automaticSelection,
+        nextProject
+      )
+      if (!completed) {
+        throw new Error("자동 요약 영상을 만들지 못했습니다.")
+      }
+      return
+    }
     advanceStep("angles")
     setNote("")
   }
 
-  async function runSelectedAngle(angle: NewsAngleOption) {
-    if (!project.source) return
-    if (isArticleReportProject(project)) {
+  async function runSelectedAngle(
+    angle: NewsAngleOption,
+    baseProject: NewsClipProject = project
+  ) {
+    if (!baseProject.source) return false
+    if (isArticleReportProject(baseProject)) {
       await runArticleAngle(angle)
-      return
+      return true
     }
     angleAbortRef.current?.abort()
     const controller = new AbortController()
     angleAbortRef.current = controller
     const signal = controller.signal
-    const selectedIssue = project.selectedIssue
+    const selectedIssue = baseProject.selectedIssue
     const directSource = selectedIssue?.directSource === true
     const isVideoSummarySelection =
-      project.sourceSelectionMode === "video-summary" &&
+      baseProject.sourceSelectionMode === "video-summary" &&
       angle.id === VIDEO_SUMMARY_SELECTION_ID
     const progressKey = `select-angle:${angle.id}:script`
     const runId = crypto.randomUUID()
@@ -2149,16 +2176,15 @@ export function NewsClipsApp({
     const stopProgressPolling = startNewsTaskProgressPolling(runId, (percent) =>
       updateOperationProgress(progressKey, runId, percent)
     )
-    // 2번 카드에 보인 구간이 실제 선택값이다. 저장돼 있던 각도 시간으로
-    // 되돌리면 3번 본문이 그 화면보다 뒤에서 시작한다.
+    // 확정한 복수 구간이 분석·자막·렌더의 단일 기준이다.
     const selectedAngleOptions = isVideoSummarySelection
       ? [
-          ...project.angleOptions.filter(
+          ...baseProject.angleOptions.filter(
             (item) => item.id !== VIDEO_SUMMARY_SELECTION_ID
           ),
           angle,
         ]
-      : project.angleOptions.map((item) =>
+      : baseProject.angleOptions.map((item) =>
           item.id === angle.id
             ? {
                 ...item,
@@ -2180,17 +2206,17 @@ export function NewsClipsApp({
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          sourceId: project.source.id,
+          sourceId: baseProject.source.id,
           profileId: activeProfileId,
           issueTitle: selectedIssue?.title ?? "",
           issueKeywords: selectedIssue?.keywords ?? [],
           issueReason: selectedIssue?.recommendationReason ?? "",
           issueArticleTitles:
             selectedIssue?.articles.map((article) => article.title) ?? [],
-          supportingSourceIds: project.supportingSources.map(
+          supportingSourceIds: baseProject.supportingSources.map(
             (source) => source.id
           ),
-          productionMode: project.productionMode,
+          productionMode: baseProject.productionMode,
           directSource,
           angleTitle: angle.title,
           angleSummary: angle.summary,
@@ -2228,15 +2254,15 @@ export function NewsClipsApp({
       }
       const draft = prepareAutomaticDraft(
         {
-          ...project,
+          ...baseProject,
           selectedAngleId: angle.id,
           angleOptions: selectedAngleOptions,
         },
-        project.source,
+        baseProject.source,
         analysis.transcript,
         analysis.candidates,
         analysis.selectedCandidate,
-        analysis.detectedSilences ?? project.detectedSilences,
+        analysis.detectedSilences ?? baseProject.detectedSilences,
         analysis.reportScript ?? "",
         analysis.reportScenes ?? [],
         analysis.removedRanges ?? [],
@@ -2261,7 +2287,7 @@ export function NewsClipsApp({
         updateOperationProgress(progressKey, runId, 80)
         const previewCreated = await generatePreview(nextProject, true, {
           busyKey: progressKey,
-          note: "선택한 구간만 이어서 영상 초안을 만드는 중입니다.",
+          note: "전체 영상에서 핵심 구간만 이어서 초안을 만드는 중입니다.",
           clearBusy: false,
           signal,
           part: "all",
@@ -2269,15 +2295,18 @@ export function NewsClipsApp({
         if (signal.aborted || !previewCreated) return
         updateOperationProgress(progressKey, runId, 100)
         advanceStep("preview")
+        return true
       } else {
         updateOperationProgress(progressKey, runId, 100)
         advanceStep("script")
+        return true
       }
     } catch (error) {
       if (signal.aborted) return
       setNote(
         error instanceof Error ? error.message : "대본을 만들지 못했습니다."
       )
+      return false
     } finally {
       if (angleAbortRef.current === controller) {
         angleAbortRef.current = null
@@ -2286,6 +2315,7 @@ export function NewsClipsApp({
       stopProgressPolling()
       updateOperationProgress(progressKey, runId, null)
     }
+    return false
   }
 
   function cancelSelectedAngle() {
@@ -3707,10 +3737,11 @@ function visibleNewsClipSteps(
 ) {
   return NEWS_CLIP_STEPS.filter((item) => {
     if (item.id === "source" || item.id === "direction") return false
-    return !(
-      item.id === "script" &&
+    const automaticVideoSummary =
       project.productionMode === "buildup2" &&
       project.sourceSelectionMode === "video-summary"
+    return !(
+      automaticVideoSummary && (item.id === "angles" || item.id === "script")
     )
   })
 }
@@ -3726,7 +3757,7 @@ function visibleWorkflowStep(
   // 원본 선택은 이슈 단계 안의 내부 과정으로만 두고 사이드바에는 노출하지 않는다.
   if (step === "source") return "issue"
   if (
-    step === "script" &&
+    (step === "angles" || step === "script") &&
     project?.productionMode === "buildup2" &&
     project.sourceSelectionMode === "video-summary"
   ) {

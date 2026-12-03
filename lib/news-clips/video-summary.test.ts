@@ -10,6 +10,7 @@ import {
   buildVideoSummaryTranscriptChunks,
   normalizeVideoSummaryPlan,
   videoSummaryPlanIsComplete,
+  videoSummaryPlanToAutomaticSelection,
   videoSummaryPlanToAngleOptions,
   videoSummaryPlanToRangeOptions,
 } from "./video-summary.ts"
@@ -69,6 +70,65 @@ test("영상 요약 후보는 복수 구간을 실제 단어 타임코드로 잠
   )
   assert.equal(plan.topics[0]?.estimatedDurationSeconds, 3.2)
   assert.equal(videoSummaryPlanIsComplete(plan), true)
+})
+
+test("요약 구간의 문장 중간 진입과 기자 소개 멘트를 제거한다", () => {
+  const broadcastTranscript: TranscriptSegment[] = [
+    {
+      id: "broadcast-1",
+      start: 0,
+      end: 1,
+      speaker: "speaker-1",
+      text: "고가 아파트 가격도 조정 흐름을",
+      words: [],
+    },
+    {
+      id: "broadcast-2",
+      start: 1,
+      end: 2,
+      speaker: "speaker-1",
+      text: "보이고 있습니다.",
+      words: [],
+    },
+    {
+      id: "broadcast-3",
+      start: 2,
+      end: 5,
+      speaker: "speaker-1",
+      text: "지수는 1.06% 하락했습니다. 김민수 기자입니다.",
+      words: [],
+    },
+  ]
+  const plan = normalizeVideoSummaryPlan(
+    {
+      overallSummary:
+        "고가 아파트 가격 조정과 지수 하락을 핵심 근거로 설명한다.",
+      topics: [
+        {
+          id: "broadcast-topic",
+          title: "고가 아파트 지수가 하락했다",
+          summary:
+            "고가 아파트가 조정 흐름을 보이며 관련 지수도 하락했다.",
+          sourceRanges: [
+            {
+              id: "broadcast-range",
+              sourceStart: 1,
+              sourceEnd: 5,
+              role: "conclusion",
+            },
+          ],
+        },
+      ],
+    },
+    broadcastTranscript,
+    { sourceId: "broadcast-source", minRangesPerTopic: 1 }
+  )
+
+  const range = plan.topics[0]?.sourceRanges[0]
+  assert.equal(range?.sourceStart, 0)
+  assert.ok((range?.sourceEnd ?? 5) < 5)
+  assert.match(range?.evidence ?? "", /^고가 아파트/)
+  assert.doesNotMatch(range?.evidence ?? "", /김민수 기자입니다/)
 })
 
 test("영상 요약 계획은 서로 다른 후보를 최대 10개까지 보존한다", () => {
@@ -157,11 +217,14 @@ test("직접 선택한 여러 구간만 원본 시간순 제작값으로 합친�
   assert.equal(selection?.ranges?.at(-1)?.role, "conclusion")
 })
 
-test("한국어 전체 요약과 3개 후보를 청크 분석 후 복수 구간으로 조립한다", async () => {
+test("전체 영상에서 가장 강한 주제 하나를 자동 제작값으로 만든다", async () => {
   let calls = 0
   const plan = await extractVideoSummaryPlan(serializeTranscript(transcript), {
     sourceId: "source-1",
     sourceTitle: "정책 토론 전체 영상",
+    minDurationSeconds: 5,
+    targetDurationSeconds: 8,
+    maxDurationSeconds: 20,
     generateText: async (system, user, maxTokens) => {
       calls += 1
       if (calls === 1) {
@@ -181,45 +244,98 @@ test("한국어 전체 요약과 3개 후보를 청크 분석 후 복수 구간�
           })),
         })
       }
-      assert.match(system, /영상 전체의 내용 지도/)
+      if (calls === 2) {
+        assert.match(system, /중심 이슈를 먼저 확정/)
+        assert.match(system, /아직 영상 구간을 고르지 말고/)
+        assert.match(system, /자극적인 발언.*전체 주제로 착각하지 마라/)
+        assert.equal(maxTokens, 1400)
+        return JSON.stringify({
+          title: "현장 피해로 드러난 정책 모순",
+          coreClaim:
+            "정책 추진 배경과 예산 부족이 현장 피해로 이어졌다.",
+          whyCentral: "서두부터 후속 조치까지 이어지는 중심 논점이다.",
+          requiredPoints: ["정책 추진 배경", "예산 부족", "현장 피해"],
+          excludedTangents: ["책임 주체의 단순 공방"],
+        })
+      }
+      if (calls === 4) {
+        assert.match(system, /최종 편집장/)
+        assert.match(system, /원본 전체의 중심 주장/)
+        assert.match(system, /주장·근거·결론/)
+        assert.match(system, /첫 3초의 주목도/)
+        assert.match(user, /"id":"topic-2"/)
+        assert.match(user, /지방 자치단체는 현장의 실제 피해를 공개했습니다/)
+        assert.equal(maxTokens, 1200)
+        return JSON.stringify({
+          selectedTopicId: "topic-2",
+          reason: "중심 주장과 현장 근거가 가장 선명하다.",
+        })
+      }
+      assert.match(system, /mainIssue는 이미 영상 전체를 따로 분석/)
+      assert.match(system, /requiredPoints를 실제 발언으로 설명/)
       assert.match(system, /sourceTitle은 원본 영상 제작자가 내세운 핵심 논점/)
       assert.match(system, /hook.*context.*evidence.*conclusion/)
       assert.match(system, /topic\.summary는 2~3문장/)
-      assert.match(system, /채워야 할 목표가 아니라 소프트 상한 가이드/)
-      assert.match(system, /120초를 넘기는 것은.*주장이 왜곡되거나/)
-      assert.doesNotMatch(system, /120초를 넘기지 않는다/)
+      assert.match(system, /내부 비교용 편집 후보/)
+      assert.match(system, /서로 다른 구성 2~3개/)
+      assert.match(system, /강제 상한/)
       assert.match(system, /sourceRanges는 서로 연속일 필요가 없다/)
       assert.match(system, /반복·부연·전환부는 range 사이의 제외 구간/)
       assert.match(system, /명확한 주장 하나/)
       assert.match(system, /결정적 근거 1~3개/)
-      assert.match(system, /20~40초만으로.*즉시 끝내고/)
-      assert.match(
-        system,
-        /시간을 채우려고 관련성이 약한 moment를 추가하지 마라/
-      )
+      assert.match(system, /반복·부연·전환 멘트로 시간을 늘리지 마라/)
       assert.match(
         user,
         /"evidence":"정부는 첫 번째 정책의 추진 배경을 설명했습니다\."/
       )
       assert.match(user, /"sourceTitle":"정책 토론 전체 영상"/)
+      assert.match(user, /"coreClaim":"정책 추진 배경과 예산 부족이 현장 피해로 이어졌다/)
       assert.equal(maxTokens, 5000)
       return JSON.stringify({
         overallSummary:
           "영상은 정책의 추진 배경을 설명하고 예산 부족과 현장 피해를 짚어 본다. 이후 법적 모순과 책임 공방, 후속 조치까지 이어진다.",
         topics: [
-          summaryTopic("topic-1", "정책의 시작과 모순", 1, 2, 4),
-          summaryTopic("topic-2", "예산 부족과 책임", 2, 3, 5),
-          summaryTopic("topic-3", "현장 피해와 후속 조치", 3, 4, 6),
+          summaryTopic(
+            "topic-1",
+            "정책 모순과 현장 피해의 핵심",
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ),
+          summaryTopic(
+            "topic-2",
+            "현장 피해로 드러난 정책 모순",
+            1,
+            2,
+            3,
+            4,
+            6
+          ),
+          summaryTopic(
+            "topic-3",
+            "예산 부족과 후속 조치의 한계",
+            1,
+            2,
+            3,
+            5,
+            6
+          ),
         ],
       })
     },
   })
 
-  assert.equal(calls, 2)
-  assert.equal(plan.topics.length, 3)
-  assert.ok(plan.topics.every((topic) => topic.sourceRanges.length === 3))
-  assert.ok(plan.topics.every((topic) => topic.summary.length >= 90))
-  assert.ok(plan.topics.every((topic) => topic.assemblyPreview.length > 0))
+  assert.equal(calls, 4)
+  assert.equal(plan.topics.length, 1)
+  assert.equal(plan.topics[0]?.title, "현장 피해로 드러난 정책 모순")
+  assert.equal(plan.topics[0]?.sourceRanges.length, 5)
+  assert.ok((plan.topics[0]?.assemblyPreview.length ?? 0) > 0)
+  const automatic = videoSummaryPlanToAutomaticSelection(plan, transcript)
+  assert.equal(automatic?.id, "video-summary-selection")
+  assert.equal(automatic?.ranges?.length, 5)
   assert.equal(videoSummaryPlanIsComplete(plan), true)
 })
 
@@ -241,17 +357,36 @@ test("독립된 핵심 논점이 하나뿐이면 후보 하나만 유지한다",
           })),
         })
       }
+      if (calls === 2) {
+        return JSON.stringify({
+          title: "정책 모순의 전체 흐름",
+          coreClaim:
+            "영상 전체가 하나의 정책 모순과 그 후속 조치를 설명한다.",
+          whyCentral: "모든 구간이 같은 논점으로 이어진다.",
+          requiredPoints: ["정책 배경", "현장 근거", "후속 조치"],
+          excludedTangents: [],
+        })
+      }
       return JSON.stringify({
         overallSummary:
           "영상은 하나의 정책 모순을 중심으로 추진 배경과 현장 근거, 이후 조치까지 설명한다.",
         topics: [
-          summaryTopic("single-topic", "정책 모순의 전체 흐름", 1, 3, 6),
+          summaryTopic(
+            "single-topic",
+            "정책 모순의 전체 흐름",
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ),
         ],
       })
     },
   })
 
-  assert.equal(calls, 2)
+  assert.equal(calls, 3)
   assert.equal(plan.topics.length, 1)
   assert.equal(videoSummaryPlanIsComplete(plan), true)
 })
@@ -271,7 +406,7 @@ test("짧은 영상은 모델 JSON이 깨져도 실제 전사로 유효한 요�
     }
   )
 
-  assert.equal(calls, 3)
+  assert.equal(calls, 4)
   assert.ok(plan.topics.length >= 1 && plan.topics.length <= 10)
   assert.ok(plan.topics.every((topic) => topic.sourceRanges.length >= 2))
   assert.ok(
@@ -282,7 +417,65 @@ test("짧은 영상은 모델 JSON이 깨져도 실제 전사로 유효한 요�
   assert.equal(videoSummaryPlanIsComplete(plan), true)
 })
 
-test("축약 응답이 깨져도 목표 시간을 채우려고 약한 구간을 추가하지 않는다", async () => {
+test("50초대 원본은 핵심이 충분하면 40초 이상의 본문을 유지한다", async () => {
+  const shortButSufficientTranscript = Array.from({ length: 7 }, (_, index) =>
+    makeLongSegment(
+      `sufficient-segment-${index + 1}`,
+      index * 9,
+      `${index + 1}번째 발언은 중심 이슈의 주장과 근거를 연결해 설명합니다.`,
+      8
+    )
+  )
+  let calls = 0
+  const plan = await extractVideoSummaryPlan(
+    serializeTranscript(shortButSufficientTranscript),
+    {
+      sourceId: "short-but-sufficient-source",
+      sourceTitle: "중심 이슈의 전체 근거",
+      minDurationSeconds: 40,
+      targetDurationSeconds: 55,
+      maxDurationSeconds: 75,
+      generateText: async () => {
+        calls += 1
+        if (calls === 1) {
+          return JSON.stringify({
+            summary: "전체 발언이 하나의 중심 이슈를 설명한다.",
+            moments: shortButSufficientTranscript.map((segment, index) => ({
+              title: `핵심 근거 ${index + 1}`,
+              summary: segment.text,
+              sourceStart: segment.start,
+              sourceEnd: segment.end,
+              score: 100 - index,
+            })),
+          })
+        }
+        if (calls === 2) {
+          return JSON.stringify({
+            title: "중심 이슈의 전체 근거",
+            coreClaim: "복수의 발언이 하나의 주장을 입증한다.",
+            whyCentral: "서두부터 결론까지 같은 논점이 이어진다.",
+            requiredPoints: ["중심 주장", "직접 근거", "결론"],
+            excludedTangents: [],
+          })
+        }
+        return JSON.stringify({
+          overallSummary:
+            "영상은 중심 이슈의 주장과 근거를 차례로 설명한다.",
+          topics: [
+            summaryTopic("너무-짧은-후보", "중심 이슈의 일부만 담은 후보", 1, 2),
+          ],
+        })
+      },
+    }
+  )
+
+  assert.equal(calls, 4)
+  assert.equal(plan.topics.length, 1)
+  assert.ok((plan.topics[0]?.estimatedDurationSeconds ?? 0) >= 40)
+  assert.ok((plan.topics[0]?.estimatedDurationSeconds ?? 0) <= 75)
+})
+
+test("축약 응답이 깨져도 강한 구간부터 고르고 상한을 지킨다", async () => {
   const fallbackTranscript = Array.from({ length: 8 }, (_, index) =>
     makeLongSegment(
       `fallback-segment-${index + 1}`,
@@ -296,7 +489,9 @@ test("축약 응답이 깨져도 목표 시간을 채우려고 약한 구간을 
     serializeTranscript(fallbackTranscript),
     {
       sourceId: "strong-fallback-source",
-      targetDurationSeconds: 120,
+      minDurationSeconds: 32,
+      targetDurationSeconds: 50,
+      maxDurationSeconds: 68,
       generateText: async () => {
         calls += 1
         if (calls > 1) return "깨진 축약 응답"
@@ -315,13 +510,16 @@ test("축약 응답이 깨져도 목표 시간을 채우려고 약한 구간을 
     }
   )
 
-  assert.equal(calls, 3)
+  assert.equal(calls, 4)
   assert.equal(plan.topics.length, 1)
-  assert.equal(plan.topics[0]?.sourceRanges.length, 3)
-  assert.deepEqual(
-    plan.topics[0]?.sourceRanges.map((range) => range.transcriptSegmentIds[0]),
-    ["fallback-segment-1", "fallback-segment-3", "fallback-segment-6"]
+  assert.ok((plan.topics[0]?.estimatedDurationSeconds ?? 0) >= 32)
+  assert.ok((plan.topics[0]?.estimatedDurationSeconds ?? 0) <= 68)
+  const selectedIds = plan.topics[0]?.sourceRanges.map(
+    (range) => range.transcriptSegmentIds[0]
   )
+  assert.ok(selectedIds?.includes("fallback-segment-1"))
+  assert.ok(selectedIds?.includes("fallback-segment-3"))
+  assert.ok(selectedIds?.includes("fallback-segment-6"))
 })
 
 test("발언 하나뿐인 짧은 영상도 가진 내용으로 요약 후보를 만든다", async () => {
@@ -352,7 +550,7 @@ test("발언 하나뿐인 짧은 영상도 가진 내용으로 요약 후보를 
   )
 })
 
-test("1분 목표를 넘어도 필요한 핵심 구간은 2분 이상 모두 보존한다", () => {
+test("핵심 구간이 많아도 자동 요약은 시간 상한을 지킨다", () => {
   const longTranscript = Array.from({ length: 12 }, (_, index) =>
     makeLongSegment(
       `long-segment-${index + 1}`,
@@ -392,14 +590,16 @@ test("1분 목표를 넘어도 필요한 핵심 구간은 2분 이상 모두 보
       minTopics: 1,
       minRangesPerTopic: 2,
       maxRangesPerTopic: NEWS_SOURCE_ASSEMBLY_MAX_RANGES,
+      minDurationSeconds: 40,
       targetDurationSeconds: 53,
-      maxDurationSeconds: 120,
+      maxDurationSeconds: 60,
     }
   )
 
   assert.equal(plan.topics.length, 1)
-  assert.equal(plan.topics[0]!.sourceRanges.length, longTranscript.length)
-  assert.ok(plan.topics[0]!.estimatedDurationSeconds > 120)
+  assert.ok(plan.topics[0]!.sourceRanges.length >= 2)
+  assert.ok(plan.topics[0]!.estimatedDurationSeconds >= 40)
+  assert.ok(plan.topics[0]!.estimatedDurationSeconds <= 60)
   assert.ok(plan.topics[0]!.sourceRanges.some((range) => range.role === "hook"))
   assert.ok(
     plan.topics[0]!.sourceRanges.some((range) => range.role === "context")
@@ -413,7 +613,10 @@ test("1분 목표를 넘어도 필요한 핵심 구간은 2분 이상 모두 보
     (angle?.coldOpen?.sourceEnd ?? 0) - (angle?.coldOpen?.sourceStart ?? 0) <= 7
   )
   const [normalizedAngle] = normalizeAngleOptions([angle])
-  assert.equal(normalizedAngle?.ranges?.length, longTranscript.length)
+  assert.equal(
+    normalizedAngle?.ranges?.length,
+    plan.topics[0]!.sourceRanges.length
+  )
 })
 
 test("겹친 구간만 반환한 불완전한 주제는 떨어진 실제 발언 조합으로 보충한다", async () => {
@@ -499,29 +702,22 @@ function rangeFor(segmentIndex: number) {
 function summaryTopic(
   id: string,
   title: string,
-  firstMoment: number,
-  secondMoment: number,
-  thirdMoment: number
+  ...moments: number[]
 ) {
   return {
     id,
     title,
     summary: `${title}을 복수 구간으로 조립한 후보다.`,
     keywords: ["정책", "근거"],
-    sourceRanges: [
-      {
-        rangeId: `summary-chunk-1-moment-${firstMoment}`,
-        role: "hook",
-      },
-      {
-        rangeId: `summary-chunk-1-moment-${secondMoment}`,
-        role: "evidence",
-      },
-      {
-        rangeId: `summary-chunk-1-moment-${thirdMoment}`,
-        role: "conclusion",
-      },
-    ],
+    sourceRanges: moments.map((moment, index) => ({
+      rangeId: `summary-chunk-1-moment-${moment}`,
+      role:
+        index === 0
+          ? "hook"
+          : index === moments.length - 1
+            ? "conclusion"
+            : "evidence",
+    })),
   }
 }
 

@@ -43,7 +43,6 @@ export function NewsClipAnglesStep({
   sourceSelectionMode,
   sourceOverview,
   sourceId,
-  sourceDuration,
   sourceTitle,
   busy,
   note,
@@ -228,9 +227,7 @@ export function NewsClipAnglesStep({
               </span>
             </Card.Header>
           ) : null}
-          <Card.Content
-            className={`grid gap-3 pt-4 ${isVideoSummary ? "grid-cols-1" : "md:grid-cols-2"}`}
-          >
+          <Card.Content className="grid gap-3 pt-4 md:grid-cols-2">
             {completedAngles.length === 0
               ? [1, 2].map((index) => (
                   <div
@@ -275,119 +272,93 @@ export function NewsClipAnglesStep({
                   )
                   const usedTranscript = transcriptForAngle(angle, transcript)
                   const summaryRanges = angle.ranges ?? []
+                  const summaryRange = summaryRanges[0]
                   return (
                     <div
                       key={angle.id}
-                      className={`rounded-xl border p-4 ${
+                      className={`relative rounded-xl border p-4 ${
                         active
                           ? "border-foreground bg-default"
                           : "border-separator"
                       }`}
                     >
-                      <p className="text-xs text-muted">{index + 1}</p>
-                      <p className="mt-1 text-base leading-6 font-medium">
+                      {isVideoSummary ? (
+                        <input
+                          type="checkbox"
+                          checked={active}
+                          aria-label={`${angle.title} 선택`}
+                          disabled={
+                            Boolean(busy) ||
+                            (!active &&
+                              selectedRangeIds.length >=
+                                NEWS_SOURCE_ASSEMBLY_MAX_RANGES)
+                          }
+                          onChange={() => toggleSummaryRange(summaryRangeId)}
+                          className="absolute top-4 right-4 size-4 accent-foreground"
+                        />
+                      ) : null}
+                      <p className="pr-8 text-xs text-muted">{index + 1}</p>
+                      <p className="mt-1 pr-8 text-base leading-6 font-medium">
                         {angle.title}
                       </p>
-                      {isVideoSummary ? (
-                        <p className="mt-3 text-xs font-medium text-muted">
-                          핵심 논점
-                        </p>
-                      ) : null}
-                      <p className="mt-1 text-sm leading-7 text-muted">
+                      <p className="mt-2 text-sm leading-6 text-muted">
                         {angle.summary}
                       </p>
-                      {isVideoSummary && summaryRanges.length ? (
-                        <section className="mt-4 border-t border-separator pt-4">
-                          <div className="flex items-center justify-between gap-3">
-                            <h3 className="text-sm font-semibold">
-                              관련 구간
-                            </h3>
-                            <span className="shrink-0 text-xs text-muted tabular-nums">
-                              {summaryRanges.length}개 · 약{" "}
-                              {formatDuration(
-                                angle.estimatedDurationSeconds ??
-                                  summaryRanges.reduce(
-                                    (total, range) =>
-                                      total +
-                                      range.sourceEnd -
-                                      range.sourceStart,
-                                    0
-                                  )
-                              )}
-                            </span>
-                          </div>
-                          <div className="mt-3 flex flex-col gap-2">
-                            {summaryRanges.map((range, rangeIndex) => (
-                              <div
-                                key={range.id}
-                                className="grid gap-3 rounded-xl border border-separator p-3 sm:grid-cols-[96px_minmax(0,1fr)_auto] sm:items-center"
-                              >
-                                <RangeThumbnail
-                                  sourceId={sourceId}
-                                  sourceDuration={sourceDuration}
-                                  start={range.sourceStart}
-                                />
-                                <div className="min-w-0">
-                                  <p className="text-sm font-medium">
-                                    {rangeIndex + 1}. {range.label}
-                                  </p>
-                                  <p className="mt-1 text-xs leading-5 text-muted">
-                                    {range.evidence || range.summary}
-                                  </p>
-                                </div>
-                                <div className="flex items-center justify-end gap-2 sm:flex-col sm:items-end">
-                                  <span className="text-xs text-muted tabular-nums">
-                                    {formatClock(range.sourceStart)}–
-                                    {formatClock(range.sourceEnd)}
-                                  </span>
-                                  <Button
-                                    size="sm"
-                                    variant="outline"
-                                    isDisabled={!sourceId}
-                                    onPress={() =>
-                                      setPreviewRange({
-                                        angleId: angle.id,
-                                        rangeId: range.id,
-                                        start: range.sourceStart,
-                                        end: range.sourceEnd,
-                                      })
-                                    }
-                                  >
-                                    재생
-                                  </Button>
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                          {previewRange?.angleId === angle.id && sourceId ? (
-                            <video
-                              ref={videoRef}
-                              key={`${sourceId}-${previewRange.rangeId}`}
-                              src={`/api/news-clips/source-file?sourceId=${encodeURIComponent(sourceId)}`}
-                              controls
-                              autoPlay
-                              playsInline
-                              preload="metadata"
-                              className="mt-3 aspect-video w-full rounded-xl bg-black"
-                              onLoadedMetadata={(event) => {
-                                event.currentTarget.currentTime =
-                                  previewRange.start
-                                void event.currentTarget
-                                  .play()
-                                  .catch(() => undefined)
-                              }}
-                              onTimeUpdate={(event) => {
-                                if (
-                                  event.currentTarget.currentTime >=
-                                  previewRange.end
-                                ) {
-                                  event.currentTarget.pause()
-                                }
-                              }}
-                            />
-                          ) : null}
-                        </section>
-                      ) : angleHasLockedRange(angle) ? (
+                      {isVideoSummary && summaryRange ? (
+                        <div className="mt-3 flex items-center justify-between gap-3">
+                          <span className="text-xs text-muted tabular-nums">
+                            {formatClock(summaryRange.sourceStart)}–
+                            {formatClock(summaryRange.sourceEnd)} · 약{" "}
+                            {formatDuration(
+                              angle.estimatedDurationSeconds ??
+                                summaryRange.sourceEnd -
+                                  summaryRange.sourceStart
+                            )}
+                          </span>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            isDisabled={!sourceId}
+                            onPress={() =>
+                              setPreviewRange({
+                                angleId: angle.id,
+                                rangeId: summaryRange.id,
+                                start: summaryRange.sourceStart,
+                                end: summaryRange.sourceEnd,
+                              })
+                            }
+                          >
+                            재생
+                          </Button>
+                        </div>
+                      ) : null}
+                      {isVideoSummary &&
+                      previewRange?.angleId === angle.id &&
+                      sourceId ? (
+                        <video
+                          ref={videoRef}
+                          key={`${sourceId}-${previewRange.rangeId}`}
+                          src={`/api/news-clips/source-file?sourceId=${encodeURIComponent(sourceId)}`}
+                          controls
+                          autoPlay
+                          playsInline
+                          preload="metadata"
+                          className="mt-3 aspect-video w-full rounded-xl bg-black"
+                          onLoadedMetadata={(event) => {
+                            event.currentTarget.currentTime =
+                              previewRange.start
+                            void event.currentTarget.play().catch(() => undefined)
+                          }}
+                          onTimeUpdate={(event) => {
+                            if (
+                              event.currentTarget.currentTime >= previewRange.end
+                            ) {
+                              event.currentTarget.pause()
+                            }
+                          }}
+                        />
+                      ) : null}
+                      {isVideoSummary ? null : angleHasLockedRange(angle) ? (
                         <section className="mt-4 border-t border-separator pt-4">
                           <div className="flex items-center justify-between gap-3">
                             <h3 className="text-sm font-semibold">
@@ -417,22 +388,8 @@ export function NewsClipAnglesStep({
                           {angle.keywords.join(" · ")}
                         </p>
                       ) : null}
-                      <div className="mt-4 flex justify-end">
-                        {isVideoSummary ? (
-                          <Button
-                            size="sm"
-                            variant={active ? "outline" : "primary"}
-                            isDisabled={
-                              Boolean(busy) ||
-                              (!active &&
-                                selectedRangeIds.length >=
-                                  NEWS_SOURCE_ASSEMBLY_MAX_RANGES)
-                            }
-                            onPress={() => toggleSummaryRange(summaryRangeId)}
-                          >
-                            {active ? "선택 해제" : "구간 선택"}
-                          </Button>
-                        ) : (
+                      {isVideoSummary ? null : (
+                        <div className="mt-4 flex justify-end">
                           <Button
                             size="sm"
                             variant={active ? "outline" : "primary"}
@@ -448,8 +405,8 @@ export function NewsClipAnglesStep({
                               progress={angleBusy ? progress : null}
                             />
                           </Button>
-                        )}
-                      </div>
+                        </div>
+                      )}
                     </div>
                   )
                 })}
@@ -563,33 +520,4 @@ function formatDuration(seconds: number) {
   const minutes = Math.floor(total / 60)
   const remainder = total % 60
   return remainder ? `${minutes}분 ${remainder}초` : `${minutes}분`
-}
-
-function RangeThumbnail({
-  sourceId,
-  sourceDuration,
-  start,
-}: {
-  sourceId: string
-  sourceDuration: number
-  start: number
-}) {
-  if (!sourceId || sourceDuration <= 0) {
-    return <div className="aspect-video w-24 rounded-lg bg-default" />
-  }
-  const frame = Math.max(
-    0,
-    Math.min(7, Math.floor((start / sourceDuration) * 8))
-  )
-  return (
-    <div
-      aria-label={`${formatClock(start)} 시작 장면`}
-      className="aspect-video w-24 rounded-lg bg-default bg-no-repeat"
-      style={{
-        backgroundImage: `url(/api/news-clips/timeline-strip?sourceId=${encodeURIComponent(sourceId)})`,
-        backgroundSize: "800% 100%",
-        backgroundPosition: `${(frame / 7) * 100}% center`,
-      }}
-    />
-  )
 }

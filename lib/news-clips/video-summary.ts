@@ -70,6 +70,7 @@ type NormalizeVideoSummaryOptions = {
   maxTopics?: number
   minRangesPerTopic?: number
   maxRangesPerTopic?: number
+  minDurationSeconds?: number
   targetDurationSeconds?: number
   maxDurationSeconds?: number
 }
@@ -104,6 +105,9 @@ export function normalizeVideoSummaryPlan(
         minRanges,
         maxRanges,
         coverage,
+        minDurationSeconds: options.minDurationSeconds,
+        targetDurationSeconds: options.targetDurationSeconds,
+        maxDurationSeconds: options.maxDurationSeconds,
       })
       return normalized ? [normalized] : []
     })
@@ -197,6 +201,17 @@ export function videoSummaryPlanToAngleOptions(
       estimatedDurationSeconds: topic.estimatedDurationSeconds,
     }
   })
+}
+
+/** 2번 선택 없이 가장 강한 요약 구성 하나를 바로 제작값으로 바꾼다. */
+export function videoSummaryPlanToAutomaticSelection(
+  plan: VideoSummaryPlan,
+  transcript: TranscriptSegment[] = []
+): NewsAngleOption | null {
+  const strongest = videoSummaryPlanToAngleOptions(plan, transcript)[0]
+  return strongest
+    ? { ...strongest, id: VIDEO_SUMMARY_SELECTION_ID }
+    : null
 }
 
 /**
@@ -374,6 +389,9 @@ function normalizeTopic(
     minRanges: number
     maxRanges: number
     coverage: VideoSummaryCoverage
+    minDurationSeconds?: number
+    targetDurationSeconds?: number
+    maxDurationSeconds?: number
   }
 ): VideoSummaryTopicOption | null {
   const record = asRecord(value)
@@ -402,14 +420,18 @@ function normalizeTopic(
       (left, right) =>
         left.sourceStart - right.sourceStart || left.sourceEnd - right.sourceEnd
     )
-  // 1분은 AI가 구간을 고를 때의 목표일 뿐 강제 상한이 아니다. 모델이
-  // 논점 완결에 필요하다고 선택한 실제 발화는 2분을 넘어도 여기서 버리지 않는다.
-  const sourceRanges = coalesceSourceRanges(
-    lockedRanges,
-    transcript,
-    options.sourceId
+  const sourceRanges = fitVideoSummaryRangesToDuration(
+    coalesceSourceRanges(lockedRanges, transcript, options.sourceId).slice(
+      0,
+      options.maxRanges
+    ),
+    {
+      minRanges: options.minRanges,
+      minDurationSeconds: options.minDurationSeconds,
+      targetDurationSeconds: options.targetDurationSeconds,
+      maxDurationSeconds: options.maxDurationSeconds,
+    }
   )
-    .slice(0, options.maxRanges)
     .map((range, order) => ({ ...range, order }))
   if (sourceRanges.length < options.minRanges) return null
 
@@ -439,6 +461,86 @@ function normalizeTopic(
     assemblyPreview,
     estimatedDurationSeconds,
   }
+}
+
+function fitVideoSummaryRangesToDuration(
+  ranges: VideoSummarySourceRange[],
+  options: {
+    minRanges: number
+    minDurationSeconds?: number
+    targetDurationSeconds?: number
+    maxDurationSeconds?: number
+  }
+) {
+  const maximum = Number(options.maxDurationSeconds)
+  if (!Number.isFinite(maximum) || maximum <= 0) return ranges
+  const total = ranges.reduce((sum, range) => sum + rangeDuration(range), 0)
+  if (total <= maximum + 0.01) return ranges
+
+  const minimum = Math.min(
+    maximum,
+    Math.max(0, Number(options.minDurationSeconds) || 0)
+  )
+  const target = Math.min(
+    maximum,
+    Math.max(minimum, Number(options.targetDurationSeconds) || minimum)
+  )
+  const ranked = ranges
+    .map((range, index) => ({ range, index }))
+    .toSorted(
+      (left, right) =>
+        rangeRolePriority(right.range.role) -
+          rangeRolePriority(left.range.role) ||
+        left.index - right.index
+    )
+  const selected: Array<{ range: VideoSummarySourceRange; index: number }> = []
+  let duration = 0
+
+  // 짧은 핵심 발언만 점수순으로 채우면 훅/근거만 남고 맥락이나 결론이
+  // 사라질 수 있다. 우선 서사의 뼈대를 한 구간씩 확보한 뒤 나머지를
+  // 중요도순으로 채운다. 단, 상한을 넘겨 억지로 넣지는 않는다.
+  for (const role of ["hook", "context", "conclusion"] as const) {
+    const candidate = ranked.find((item) => item.range.role === role)
+    if (!candidate) continue
+    const nextDuration = duration + rangeDuration(candidate.range)
+    if (nextDuration > maximum + 0.01) continue
+    selected.push(candidate)
+    duration = nextDuration
+  }
+
+  for (const candidate of ranked) {
+    if (selected.includes(candidate)) continue
+    const nextDuration = duration + rangeDuration(candidate.range)
+    if (nextDuration > maximum + 0.01) continue
+    selected.push(candidate)
+    duration = nextDuration
+    if (duration >= target && selected.length >= options.minRanges) break
+  }
+  if (selected.length < options.minRanges || duration < minimum) {
+    for (const candidate of ranked) {
+      if (selected.includes(candidate)) continue
+      const nextDuration = duration + rangeDuration(candidate.range)
+      if (nextDuration > maximum + 0.01) continue
+      selected.push(candidate)
+      duration = nextDuration
+      if (selected.length >= options.minRanges && duration >= minimum) break
+    }
+  }
+
+  return (selected.length ? selected : ranked.slice(0, options.minRanges))
+    .toSorted((left, right) => left.index - right.index)
+    .map(({ range }) => range)
+}
+
+function rangeRolePriority(role: VideoSummaryRangeRole) {
+  if (role === "hook") return 5
+  if (role === "evidence") return 4
+  if (role === "context") return 3
+  return 2
+}
+
+function rangeDuration(range: VideoSummarySourceRange) {
+  return Math.max(0, range.sourceEnd - range.sourceStart)
 }
 
 function normalizeSourceRange(
@@ -493,18 +595,26 @@ function lockedRangeFromBounds(
   summary: string,
   transcript: TranscriptSegment[]
 ): VideoSummarySourceRange | null {
+  const completeStart = completeTranscriptStart(start, transcript)
   const segments = transcript.filter((segment) => {
     const speech = transcriptSegmentSpeechBounds(segment)
-    return speech.end > start + 0.001 && speech.start < end - 0.001
+    return speech.end > completeStart + 0.001 && speech.start < end - 0.001
   })
   const first = segments[0]
   const last = segments.at(-1)
   if (!first || !last) return null
   const sourceStart = round(transcriptSegmentSpeechBounds(first).start)
-  const sourceEnd = round(transcriptSegmentSpeechBounds(last).end)
+  const trailingTrim = trimTrailingBroadcastBoilerplate(last)
+  const sourceEnd = round(
+    trailingTrim?.sourceEnd ?? transcriptSegmentSpeechBounds(last).end
+  )
   if (sourceEnd - sourceStart < 0.12) return null
   const evidence = segments
-    .map((segment) => normalizeWhitespace(segment.text))
+    .map((segment) =>
+      segment === last && trailingTrim
+        ? trailingTrim.text
+        : normalizeWhitespace(segment.text)
+    )
     .filter(Boolean)
     .join(" ")
   return {
@@ -519,6 +629,60 @@ function lockedRangeFromBounds(
     evidence,
     transcriptSegmentIds: segments.map((segment) => segment.id),
   }
+}
+
+function completeTranscriptStart(start: number, transcript: TranscriptSegment[]) {
+  const firstIndex = transcript.findIndex(
+    (segment) => transcriptSegmentSpeechBounds(segment).end > start + 0.001
+  )
+  if (firstIndex <= 0) return start
+  let index = firstIndex
+  while (index > 0) {
+    const previous = transcript[index - 1]!
+    const current = transcript[index]!
+    const previousBounds = transcriptSegmentSpeechBounds(previous)
+    const currentBounds = transcriptSegmentSpeechBounds(current)
+    if (
+      currentBounds.start - previousBounds.end > 0.12 ||
+      transcriptTextEndsUtterance(previous.text)
+    ) {
+      break
+    }
+    index -= 1
+  }
+  return transcriptSegmentSpeechBounds(transcript[index]!).start
+}
+
+function trimTrailingBroadcastBoilerplate(segment: TranscriptSegment) {
+  const text = normalizeWhitespace(segment.text)
+  const match = text.match(
+    /(?:\s|^)(?:(?:MBC|KBS|SBS|YTN|JTBC|TV\s*조선|MBN|CBS)\s*(?:뉴스)?\s*)?(?:[\uAC00-\uD7A3]{2,4}\s+)?(?:기자|앱커)(?:입니다|였습니다)[.!?]?$/u
+  )
+  if (!match || match.index === undefined) return null
+  const content = text.slice(0, match.index).trim()
+  if (!content || !transcriptTextEndsUtterance(content)) return null
+  const bounds = transcriptSegmentSpeechBounds(segment)
+  const words = validWords(segment)
+  const boilerplateWordCount = match[0].trim().split(/\s+/).length
+  const exactWordEnd =
+    words.length > boilerplateWordCount
+      ? words[words.length - boilerplateWordCount - 1]?.end
+      : undefined
+  const contentWeight = content.replace(/\s+/g, "").length
+  const totalWeight = Math.max(1, text.replace(/\s+/g, "").length)
+  const estimatedEnd =
+    bounds.start + (bounds.end - bounds.start) * (contentWeight / totalWeight)
+  const sourceEnd = Math.min(
+    bounds.end - 0.12,
+    Math.max(bounds.start + 0.12, exactWordEnd ?? estimatedEnd)
+  )
+  return { text: content, sourceEnd }
+}
+
+function transcriptTextEndsUtterance(value: string) {
+  return /(?:[.!?]["'’”)]*|(?:다|요|죠|네|까|습니다|했습니다|됩니다|입니다|였습니다))\s*$/u.test(
+    normalizeWhitespace(value)
+  )
 }
 
 function coalesceSourceRanges(
@@ -538,7 +702,7 @@ function coalesceSourceRanges(
       Math.max(previous.sourceEnd, range.sourceEnd),
       previous.id,
       sourceId,
-      previous.role,
+      mergedRangeRole(previous.role, range.role),
       previous.label,
       previous.summary,
       transcript
@@ -546,6 +710,16 @@ function coalesceSourceRanges(
     if (combined) merged[merged.length - 1] = combined
   }
   return merged
+}
+
+function mergedRangeRole(
+  previous: VideoSummaryRangeRole,
+  next: VideoSummaryRangeRole
+) {
+  if (previous === "hook") return previous
+  if (next === "conclusion") return next
+  if (previous === "context") return previous
+  return next
 }
 
 function transcriptCoverage(

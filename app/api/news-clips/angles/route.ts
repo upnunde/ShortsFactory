@@ -19,7 +19,7 @@ import {
 import { transcribeWithLocalWhisper } from "@/lib/server/news-clips/whisper"
 import { detectAudioSilence } from "@/lib/server/news-clips/vad"
 import { extractVideoSummaryPlan } from "@/lib/server/news-clips/video-summary"
-import { videoSummaryPlanToRangeOptions } from "@/lib/news-clips/video-summary"
+import { videoSummaryPlanToAutomaticSelection } from "@/lib/news-clips/video-summary"
 import type { IssueAngleContext } from "@/lib/news-clips/issue-angle-context"
 
 export const runtime = "nodejs"
@@ -111,7 +111,7 @@ export async function POST(request: Request) {
   const cacheKey = createHash("sha256")
     .update(
       JSON.stringify({
-        version: "angles-v3-range-selection",
+        version: "angles-v6-main-issue-first-40-90",
         productionMode,
         sourceSelectionMode,
         directSource,
@@ -155,18 +155,23 @@ export async function POST(request: Request) {
           sourceTitle: source.title,
           focus,
           concurrency: 4,
-          // 제목 카드·서두·마무리를 포함한 최종본 약 1분을 기본 목표로 삼는다.
-          // 2분은 강제 상한이 아니라 핵심 내용이 충분히 길 때의 참고 기준이다.
-          targetDurationSeconds: Math.max(
-            20,
-            60 - settings.titleCardSeconds - 7
+          // 서두·마무리가 끄지면 최종본이 40초 아래로 짧아지던
+          // 문제를 막기 위해 원본 본문 자체를 40초 이상 확보한다.
+          // 원본 전체 발화가 40초보다 짧으면 있는 핵심만 사용한다.
+          minDurationSeconds: 40,
+          targetDurationSeconds: 55,
+          maxDurationSeconds: Math.max(
+            60,
+            90 - settings.titleCardSeconds - 12
           ),
-          maxDurationSeconds: 120,
         }),
         detectedSilencesPromise,
       ])
-      const angles = videoSummaryPlanToRangeOptions(plan, parsedTranscript)
-      if (angles.length === 0) {
+      const automaticSelection = videoSummaryPlanToAutomaticSelection(
+        plan,
+        parsedTranscript
+      )
+      if (!automaticSelection) {
         return NextResponse.json(
           { message: "전체 영상에서 관련 구간을 찾지 못했습니다." },
           { status: 422 }
@@ -175,7 +180,7 @@ export async function POST(request: Request) {
       const result = {
         cacheKey,
         transcript: parsedTranscript,
-        angles,
+        angles: [automaticSelection],
         sourceOverview: plan.overallSummary,
         detectedSilences,
         sourceChannel: source.channel,
