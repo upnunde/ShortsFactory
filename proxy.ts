@@ -6,7 +6,13 @@ import {
   isValidSessionToken,
 } from "./lib/auth"
 
-const PUBLIC_PATHS = new Set(["/login", "/api/auth/login"])
+const PUBLIC_PATHS = new Set([
+  "/about",
+  "/login",
+  "/privacy",
+  "/terms",
+  "/api/auth/login",
+])
 
 export function proxy(request: NextRequest) {
   const { pathname, search } = request.nextUrl
