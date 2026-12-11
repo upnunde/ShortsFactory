@@ -1021,6 +1021,24 @@ test("원본 음성 자막은 합치지 않고 타임코드를 유지한다", ()
   assert.equal(cues[2]?.start, 20)
 })
 
+test("한 줄 폭이 부족해도 수식어와 단위명사는 다음 칸으로 함께 넘어간다", () => {
+  const chunks = splitIntoSubtitleChunks(
+    "우월적 지위를 이용한 여러 가지 불공정 행위들로 인해서 두 명이나 피해를 봤습니다.",
+    {
+      ...defaultNewsClipSettings.bodySubtitleText,
+      width: 870,
+      fontSize: 58,
+      letterSpacing: 0,
+    }
+  )
+  const lines = chunks.flatMap((chunk) => chunk.split("\n"))
+
+  assert.ok(lines.every((line) => !/(?:여러|두)$/u.test(line)))
+  assert.ok(lines.every((line) => !/^(?:가지|명)/u.test(line)))
+  assert.ok(chunks.some((chunk) => chunk.includes("여러 가지")))
+  assert.ok(chunks.some((chunk) => chunk.includes("두 명")))
+})
+
 test("긴 본문 자막은 자연스러운 의미 단위와 최대 두 줄로 나눈다", () => {
   const cues = normalizeSubtitleCues(
     [

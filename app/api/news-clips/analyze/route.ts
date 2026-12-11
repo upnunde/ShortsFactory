@@ -47,6 +47,7 @@ export async function POST(request: Request) {
     transcript?: unknown
     useClaude?: unknown
     reselect?: unknown
+    fresh?: unknown
     supportingSourceIds?: unknown
     issueTitle?: unknown
     issueKeywords?: unknown
@@ -198,8 +199,9 @@ export async function POST(request: Request) {
     typeof body?.supplementalContext === "string"
       ? body.supplementalContext.trim().slice(0, 5000)
       : ""
-  const cached = await readAnalysisCache(sourceId)
-  if (body?.reselect !== true) {
+  const fresh = body?.fresh === true
+  const cached = fresh ? null : await readAnalysisCache(sourceId)
+  if (body?.reselect !== true && !fresh) {
     if (
       cached &&
       typeof cached === "object" &&
@@ -422,6 +424,11 @@ export async function POST(request: Request) {
       avoidPrevious,
       lockedRange: lockedAngleRange,
       lockedRanges: lockedAngleRanges,
+      scriptFromSource:
+        productionMode === "report" &&
+        directSource &&
+        !angleTitle &&
+        !lockedAngleRange,
     }
     let transcriptForAnalysis = transcript
     let refinedRange = lockedAngleRange
@@ -436,6 +443,7 @@ export async function POST(request: Request) {
     let transcriptQualityReasons: string[] = []
     let refinement = lockedRefinement
     if (
+      !analysisContext.scriptFromSource &&
       !refinement &&
       source.localFile &&
       !pasted &&
@@ -495,7 +503,7 @@ export async function POST(request: Request) {
       sourceChannel: refreshedSource.channel,
       sourceTitle: refreshedSource.title,
     }
-    await writeAnalysisCache(sourceId, result)
+    if (!fresh) await writeAnalysisCache(sourceId, result)
     await progress(100, "완료")
     return NextResponse.json({ ...result, cached: false })
   } catch (error) {
@@ -508,6 +516,19 @@ export async function POST(request: Request) {
       return NextResponse.json(
         { message: "분석을 취소했습니다." },
         { status: 499 }
+      )
+    }
+    const code = error instanceof Error ? error.message : ""
+    if (code === "no-credit") {
+      return NextResponse.json(
+        { message: "클로드 크레딧이 없습니다. 충전한 뒤 링크를 다시 넣어 주세요." },
+        { status: 402 }
+      )
+    }
+    if (code === "no-key" || code === "rejected-key") {
+      return NextResponse.json(
+        { message: "클로드 키를 확인하지 못했습니다." },
+        { status: 401 }
       )
     }
     if (error instanceof Error && error.message === "issue-focus-mismatch") {

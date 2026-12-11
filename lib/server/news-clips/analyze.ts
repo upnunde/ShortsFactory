@@ -66,6 +66,10 @@ export type NewsAnalysisSourceContext = {
     start: number
     end: number
   }>
+  /**
+   * 보도형에서 주제 선택 없이, 사용자가 넣은 영상 전체와 채널 가이드로 대본을 쓴다.
+   */
+  scriptFromSource?: boolean
 }
 
 /**
@@ -152,10 +156,12 @@ export async function analyzeNewsTranscript(
           settings,
           sourceContext.issue,
           sourceContext.supplementalContext,
-          sourceContext.directSource === true
-            ? ""
-            : sourceContext.channelDirection,
-          sourceContext.directSource === true,
+          sourceContext.scriptFromSource
+            ? sourceContext.channelDirection
+            : sourceContext.directSource === true
+              ? ""
+              : sourceContext.channelDirection,
+          sourceContext.directSource === true && !sourceContext.scriptFromSource,
           sourceContext.avoidPrevious?.titles ?? []
         )
       )
@@ -204,10 +210,14 @@ export async function analyzeNewsTranscript(
       buildupDraftPromise ? await buildupDraftPromise : undefined
     )
   }
-  // 보도형은 TTS 대본이 최종 길이를 결정한다. 목표 초수에 맞추기 위해
-  // 근거 원본을 잘라내지 않고 사용자가 고른 후보 구간을 그대로 유지한다.
-  const windowStart = selectedCandidate.sourceStart
-  const windowEnd = selectedCandidate.sourceEnd
+  // 보도형은 TTS 대본이 최종 길이를 결정한다. 주제 선택 없이 들어온 영상은
+  // 전체 발화를 근거로 쓰고, 그 외에는 고른 후보 구간을 유지한다.
+  const windowStart = sourceContext.scriptFromSource
+    ? transcript[0]!.start
+    : selectedCandidate.sourceStart
+  const windowEnd = sourceContext.scriptFromSource
+    ? transcript.at(-1)!.end
+    : selectedCandidate.sourceEnd
   const sourceWindowDuration = Math.max(0.12, windowEnd - windowStart)
   let report = localReport(transcript, {
     ...selectedCandidate,
@@ -898,14 +908,24 @@ async function reportWithClaude(
   settings: NewsClipSettings,
   sourceContext: NewsAnalysisSourceContext
 ) {
-  const relevant = sourceContext.directSource
-    ? transcript.slice(0, 180)
-    : transcript.filter(
-        (segment) =>
-          segment.end >= candidate.sourceStart - 15 &&
-          segment.start <= candidate.sourceEnd + 15
-      )
-  const focusRules = sourceContext.directSource
+  const relevant = sourceContext.scriptFromSource
+    ? reportScriptTranscript(transcript)
+    : sourceContext.directSource
+      ? transcript.slice(0, 180)
+      : transcript.filter(
+          (segment) =>
+            segment.end >= candidate.sourceStart - 15 &&
+            segment.start <= candidate.sourceEnd + 15
+        )
+  const focusRules = sourceContext.scriptFromSource
+    ? [
+        "사용자가 영상과 대본 가이드만 줬다. 주제를 다시 고르는 단계는 없다.",
+        "transcript에서 이 영상의 주요 내용을 직접 파악하고, 그 내용을 중심으로 논평 대본 하나를 쓴다.",
+        "channelDirection은 사용자가 정한 대본 가이드다. 누구의 주장을 옹호하고 누구의 조치·발언을 비판할지는 이 가이드를 따른다.",
+        "사실·인용·숫자는 transcript에 있는 것만 쓴다. 이 영상에 없는 다른 이슈로 주제를 바꾸지 않는다.",
+        "selectedIssue는 영상 제목일 뿐이며, 제목과 자막이 다르면 자막의 주요 내용을 따른다.",
+      ]
+    : sourceContext.directSource
     ? [
         "사용자가 URL이나 파일로 직접 지정한 원본 영상이다. 대본의 절대 기준은 제공된 transcript(원본 발언)다.",
         "원본 자막에 실제로 나온 인물·사건·주장만 다룬다. 원본에 없는 다른 정치 이슈·정책·사건을 끌어와 주제를 바꾸지 않는다.",
@@ -942,9 +962,11 @@ async function reportWithClaude(
       "JSON 객체만 출력한다: {script:string, visuals:[{visual:'source',sourceId:string,sourceStart:number,sourceEnd:number}]}",
     ].join("\n"),
     JSON.stringify({
-      channelDirection: sourceContext.directSource
-        ? ""
-        : sourceContext.channelDirection,
+      channelDirection: sourceContext.scriptFromSource
+        ? sourceContext.channelDirection
+        : sourceContext.directSource
+          ? ""
+          : sourceContext.channelDirection,
       directSource: sourceContext.directSource === true,
       selectedIssue: sourceContext.issue,
       supplementalContext: sourceContext.supplementalContext,
@@ -1104,6 +1126,21 @@ async function reportWithClaude(
       })
     : []
   return { script, preferred }
+}
+
+/** 긴 영상은 앞·가운데·뒤를 끊어 주요 내용이 한쪽에 치우치지 않게 한다. */
+function reportScriptTranscript(
+  transcript: TranscriptSegment[],
+  limit = 240
+) {
+  if (transcript.length <= limit) return transcript
+  const chunk = Math.floor(limit / 3)
+  const middle = Math.floor((transcript.length - chunk) / 2)
+  return [
+    ...transcript.slice(0, chunk),
+    ...transcript.slice(middle, middle + chunk),
+    ...transcript.slice(-chunk),
+  ]
 }
 
 function localReport(

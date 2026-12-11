@@ -11,6 +11,7 @@ import type {
 const MINIMUM_BODY_PIECE_SECONDS = 0.1
 
 type BodyBounds = { start: number; end: number }
+type SourceRange = { start: number; end: number }
 
 export type BuildupBodyCutPlan = {
   scenes: NewsReportScene[]
@@ -139,6 +140,73 @@ export function applyBuildupBodyCuts(
     deletedDuration: round(Math.max(0, end - start - keptDuration)),
     reason: "",
   }
+}
+
+/**
+ * 각 keep 조각은 source-timed 자막과 하나 이상 겹쳐야 한다. 겹침이 없는
+ * 고아 조각만 제거하고, 자막이 있는 조각의 앞뒤 여백과 내부 호흡은 유지한다.
+ */
+export function pruneOrphanBuildupBodyCuts(
+  scenes: NewsReportScene[],
+  keepRanges: KeepRange[],
+  retainedSubtitleRanges: SourceRange[]
+) {
+  const quoteScenes = scenes.filter(isBuildupQuote)
+  if (!quoteScenes.length) {
+    return { scenes, keepRanges, changed: false }
+  }
+
+  const usableRanges = retainedSubtitleRanges
+    .map((range) => ({
+      start: Math.min(range.start, range.end),
+      end: Math.max(range.start, range.end),
+    }))
+    .filter(
+      (range) =>
+        Number.isFinite(range.start) &&
+        Number.isFinite(range.end) &&
+        range.end - range.start >= 0.04 &&
+        quoteScenes.some(
+          (scene) =>
+            range.end > scene.sourceStart + 0.001 &&
+            range.start < scene.sourceEnd - 0.001
+        )
+    )
+  if (!usableRanges.length) {
+    return { scenes, keepRanges, changed: false }
+  }
+
+  const retainedIds = new Set<string>()
+  for (const scene of quoteScenes) {
+    const overlapsSubtitle = usableRanges.some(
+      (range) =>
+        range.end > scene.sourceStart + 0.001 &&
+        range.start < scene.sourceEnd - 0.001
+    )
+    if (overlapsSubtitle) retainedIds.add(scene.id)
+  }
+  if (!retainedIds.size) {
+    return { scenes, keepRanges, changed: false }
+  }
+
+  const nextScenes = scenes.flatMap((scene) => {
+    if (!isBuildupQuote(scene)) return [scene]
+    return retainedIds.has(scene.id) ? [scene] : []
+  })
+  const nextQuoteScenes = nextScenes.filter(isBuildupQuote)
+  const nextKeepRanges = reindexKeepRanges(
+    nextQuoteScenes.map((scene) => ({
+      sourceStart: scene.sourceStart,
+      sourceEnd: scene.sourceEnd,
+      outputStart: 0,
+      outputEnd: 0,
+    }))
+  )
+  const changed = nextQuoteScenes.length !== quoteScenes.length
+
+  return changed
+    ? { scenes: nextScenes, keepRanges: nextKeepRanges, changed: true }
+    : { scenes, keepRanges, changed: false }
 }
 
 /**

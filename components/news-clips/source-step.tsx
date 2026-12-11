@@ -103,10 +103,11 @@ export function NewsClipSourceStep({
     reportScenes: NewsReportScene[],
     removedRanges?: RemovedRange[],
     keepRanges?: KeepRange[],
-    sourceMeta?: { channel?: string; title?: string }
+    sourceMeta?: { channel?: string; title?: string },
+    fresh?: boolean
   ) => void | Promise<void>
 }) {
-  const { query, issues, dismissedIssueKeys } = issueSearch
+  const { query } = issueSearch
   const [issueMessage, setIssueMessage] = useState("")
   const [url, setUrl] = useState("")
   const [title, setTitle] = useState("")
@@ -117,6 +118,7 @@ export function NewsClipSourceStep({
   const [subtitle, setSubtitle] = useState<File | null>(null)
   const [directVideoFile, setDirectVideoFile] = useState<File | null>(null)
   const [sourceFocus, setSourceFocus] = useState("")
+  const freshSourceIdRef = useRef("")
   const directVideoInputRef = useRef<HTMLInputElement>(null)
   const directYoutubeUrl = extractYouTubeUrl(query)
   const isBuildup2 = productionMode === "buildup2"
@@ -125,8 +127,6 @@ export function NewsClipSourceStep({
     Boolean(directYoutubeUrl) ||
     Boolean(directVideoFile) ||
     (isBuildup2 && Boolean(query.trim()))
-  const canAutoSearch =
-    !isBuildup2 && Boolean(query.trim()) && !directYoutubeUrl
   const analyzeBusyKeys = ["url-source", "file-source"] as const
 
   function runIssueAction() {
@@ -142,85 +142,7 @@ export function NewsClipSourceStep({
       onYoutubeUrl(directYoutubeUrl, focus)
       return
     }
-    if (isBuildup2) {
-      setIssueMessage("YouTube URL을 입력하거나 영상 파일을 추가해 주세요.")
-    } else {
-      setIssueMessage("키워드로 자동검색하거나 URL·영상 파일을 추가해 주세요.")
-    }
-  }
-
-  async function discoverIssues() {
-    onBusy("issues")
-    onNote("")
-    setIssueMessage("")
-    onIssueSearch({ dismissedIssueKeys: [] })
-    try {
-      const response = await fetch(
-        `/api/news-clips/issues?profileId=${encodeURIComponent(profileId)}&query=${encodeURIComponent(query)}`
-      )
-      const body = (await response.json()) as {
-        issues?: RecommendedNewsIssue[]
-        message?: string
-      }
-      if (!response.ok) {
-        setIssueMessage(body.message || "최근 이슈를 찾지 못했습니다.")
-      } else {
-        onIssueSearch({ issues: body.issues ?? [] })
-        setIssueMessage(
-          (body.issues ?? []).length
-            ? query.trim()
-              ? `‘${query.trim()}’ 관련 웹 이슈를 추천순으로 정리했습니다.`
-              : "웹 뉴스와 공개 커뮤니티 신호에서 최근 이슈를 추천했습니다."
-            : "조건에 맞는 최근 이슈가 없습니다."
-        )
-      }
-    } catch {
-      setIssueMessage("최근 이슈를 찾지 못했습니다.")
-    } finally {
-      onBusy("")
-    }
-  }
-
-  async function replaceIssue(issue: RecommendedNewsIssue) {
-    onBusy(`replace-issue:${issue.id}`)
-    onNote("")
-    setIssueMessage("")
-    try {
-      const response = await fetch(
-        `/api/news-clips/issues?profileId=${encodeURIComponent(profileId)}&query=${encodeURIComponent(query)}&limit=12`
-      )
-      const body = (await response.json()) as {
-        issues?: RecommendedNewsIssue[]
-        message?: string
-      }
-      if (!response.ok) {
-        setIssueMessage(body.message || "다른 이슈를 찾지 못했습니다.")
-        return
-      }
-      const unavailable = new Set([
-        ...issues.map(issueKey),
-        ...dismissedIssueKeys,
-        issueKey(issue),
-      ])
-      const replacement = (body.issues ?? []).find(
-        (candidate) => !unavailable.has(issueKey(candidate))
-      )
-      if (!replacement) {
-        setIssueMessage("현재 조건에서 대체할 다른 이슈가 없습니다.")
-        return
-      }
-      onIssueSearch({
-        dismissedIssueKeys: [...dismissedIssueKeys, issueKey(issue)],
-        issues: issues.map((item) =>
-          item.id === issue.id ? replacement : item
-        ),
-      })
-      setIssueMessage("해당 위치를 새로운 추천 이슈로 교체했습니다.")
-    } catch {
-      setIssueMessage("다른 이슈를 찾지 못했습니다.")
-    } finally {
-      onBusy("")
-    }
+    setIssueMessage("YouTube URL을 입력하거나 영상 파일을 추가해 주세요.")
   }
 
   const searchSources = useCallback(
@@ -279,10 +201,6 @@ export function NewsClipSourceStep({
     [onBusy, onNote, onSourceSearch, profileId]
   )
 
-  function chooseIssue(issue: RecommendedNewsIssue) {
-    onIssueSelected(issue)
-  }
-
   useEffect(() => {
     const hasLegacyResults = sourceSearch.results.some(
       (result) =>
@@ -331,6 +249,7 @@ export function NewsClipSourceStep({
           viewCount: item?.viewCount || 0,
           commentCount: item?.commentCount || 0,
           searchMetrics: item?.searchMetrics || null,
+          ...(!item ? { fresh: true } : {}),
         }),
       })
       const body = (await response.json()) as NewsSource & { message?: string }
@@ -338,6 +257,7 @@ export function NewsClipSourceStep({
         onNote(body.message || "원본을 승인하지 못했습니다.")
         return
       }
+      freshSourceIdRef.current = item ? "" : body.id
       onSource(body)
       onNote("원본을 선택했습니다. 대본을 만들 수 있습니다.")
     } catch {
@@ -379,6 +299,7 @@ export function NewsClipSourceStep({
 
   async function analyze(approvedSource = source) {
     if (!approvedSource) return
+    const fresh = freshSourceIdRef.current === approvedSource.id
     onBusy("analyze")
     onNote("")
     try {
@@ -396,6 +317,7 @@ export function NewsClipSourceStep({
             selectedIssue?.articles.map((article) => article.title) ?? [],
           supportingSourceIds: [],
           productionMode,
+          ...(fresh ? { fresh: true, reselect: true } : {}),
         }),
       })
       const body = (await response.json()) as {
@@ -435,7 +357,8 @@ export function NewsClipSourceStep({
         {
           channel: body.sourceChannel,
           title: body.sourceTitle,
-        }
+        },
+        fresh
       )
     } catch {
       onNote("전체 발언을 분석하지 못했습니다.")
@@ -444,12 +367,7 @@ export function NewsClipSourceStep({
     }
   }
 
-  const headerTitle =
-    mode === "issue"
-      ? isBuildup2
-        ? "원본 추가"
-        : "원문 내용 파악"
-      : "원본 고르기"
+  const headerTitle = mode === "issue" ? "원본 추가" : "원본 고르기"
 
   return (
     <div className="flex min-h-0 w-full flex-1 flex-col overflow-hidden">
@@ -502,14 +420,14 @@ export function NewsClipSourceStep({
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
                     <Card.Title>
-                      {isBuildup2 ? "분석할 원본" : "추천 이슈"}
+                      {isBuildup2 ? "분석할 원본" : "원본 추가"}
                     </Card.Title>
                     <p className="mt-1 text-sm text-muted">
                       {isVideoSummary
                         ? "원본 전체 분석 · 핵심 구간 요약"
                         : isBuildup2
                           ? "서두 TTS · 원본 핵심 발언"
-                          : "전체 TTS · 관련 자료 자동 배치"}
+                          : "넣은 영상과 채널 가이드로 대본 작성"}
                     </p>
                   </div>
                   <div className="flex shrink-0 items-center gap-2">
@@ -547,18 +465,10 @@ export function NewsClipSourceStep({
                     }
                     onKeyDown={(event) => {
                       if (event.key !== "Enter" || busy !== "") return
-                      if (canAutoSearch) {
-                        void discoverIssues()
-                        return
-                      }
                       runIssueAction()
                     }}
                     className={`${field} min-w-0 flex-1`}
-                    placeholder={
-                      isBuildup2
-                        ? "YouTube URL 입력"
-                        : "주제 또는 YouTube URL 입력"
-                    }
+                    placeholder="YouTube URL 입력"
                   />
                   <input
                     id="news-clip-direct-video-file"
@@ -593,35 +503,21 @@ export function NewsClipSourceStep({
                       }
                       loadingLabel={
                         busy === "file-source:script"
-                          ? "핵심 정리 중"
+                          ? isBuildup2
+                            ? "핵심 정리 중"
+                            : "대본 작성 중"
                           : "영상 확인 중"
                       }
                     />
                   </Button>
-                  {!isBuildup2 ? (
-                    <Button
-                      className="shrink-0"
-                      variant="outline"
-                      isDisabled={
-                        (busy === "" && !canAutoSearch) ||
-                        buttonBusyDisabled(busy, "issues")
-                      }
-                      onPress={() => void discoverIssues()}
-                    >
-                      <LoadingButtonLabel
-                        loading={busyMatches(busy, "issues")}
-                        label="자동검색"
-                        loadingLabel="이슈 검색 중"
-                        progress={busyMatches(busy, "issues") ? progress : null}
-                      />
-                    </Button>
-                  ) : null}
                 </div>
                 <label className="flex flex-col gap-2">
                   <span className="text-sm font-medium">
                     {isVideoSummary
                       ? "분석 기준 키워드 · 문장 (선택)"
-                      : "주요 키워드 · 문장"}
+                      : isBuildup2
+                        ? "주요 키워드 · 문장"
+                        : "추가로 강조할 내용 (선택)"}
                   </span>
                   <textarea
                     rows={2}
@@ -631,7 +527,9 @@ export function NewsClipSourceStep({
                     placeholder={
                       isVideoSummary
                         ? "비워두면 영상 제목 기준 · 예: 예산 모순, 현장 피해"
-                        : "예: 이 발언의 핵심 주장, 예산 낭비 근거"
+                        : isBuildup2
+                          ? "예: 이 발언의 핵심 주장, 예산 낭비 근거"
+                          : "비워두면 설정에 저장한 가이드만 적용"
                     }
                     onChange={(event) =>
                       setSourceFocus(event.currentTarget.value)
@@ -650,14 +548,16 @@ export function NewsClipSourceStep({
                     <LoadingButtonLabel
                       loading={busyMatches(busy, [...analyzeBusyKeys])}
                       label={
-                        directYoutubeUrl && !isBuildup2
-                          ? "URL로 시작"
+                        !isBuildup2
+                          ? "대본 작성"
                           : "원본 분석"
                       }
                       loadingLabel={
                         busy === "url-source:script" ||
                         busy === "file-source:script"
-                          ? "핵심 정리 중"
+                          ? isBuildup2
+                            ? "핵심 정리 중"
+                            : "대본 작성 중"
                           : "영상 확인 중"
                       }
                       progress={
@@ -680,109 +580,6 @@ export function NewsClipSourceStep({
                   </div>
                 ) : null}
               </Card.Content>
-              {!isBuildup2 && issues.length ? (
-                <Card.Content className="grid gap-3 border-t border-separator pt-4 md:grid-cols-2">
-                  {issues.map((issue) => {
-                    const selecting = busy.startsWith(
-                      `select-issue:${issue.id}`
-                    )
-                    return (
-                      <div
-                        key={issue.id}
-                        className={`rounded-xl border p-4 ${
-                          selectedIssue?.id === issue.id
-                            ? "border-foreground bg-default"
-                            : "border-separator"
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-3">
-                          <p className="leading-6 font-medium">{issue.title}</p>
-                          <div className="flex shrink-0 flex-wrap justify-end gap-1.5">
-                            <Chip size="sm" variant="soft" color="success">
-                              적합도 {issue.score}점
-                            </Chip>
-                            <Chip size="sm" variant="soft" color="warning">
-                              화제성 {issue.trendScore ?? 0}점
-                            </Chip>
-                          </div>
-                        </div>
-                        <p className="mt-2 text-xs leading-5 text-muted">
-                          {issue.recommendationReason}
-                        </p>
-                        <div className="mt-3 flex flex-wrap gap-2 text-xs text-muted">
-                          <span>기사 {issue.articleCount}건</span>
-                          <span>·</span>
-                          <span>매체 {issue.sourceCount}곳</span>
-                          {issue.communityMentionCount > 0 ? (
-                            <>
-                              <span>·</span>
-                              <span>
-                                커뮤니티 {issue.communityMentionCount}건
-                              </span>
-                            </>
-                          ) : null}
-                        </div>
-                        <div className="mt-3 flex flex-col gap-1 text-xs text-muted">
-                          {issue.articles.map((article) => (
-                            <a
-                              key={article.url}
-                              href={article.url}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="line-clamp-1 underline"
-                            >
-                              {article.source || "웹 뉴스"} · {article.title}
-                            </a>
-                          ))}
-                        </div>
-                        <div className="mt-4 flex flex-wrap justify-end gap-2">
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            isDisabled={buttonBusyDisabled(
-                              busy,
-                              `replace-issue:${issue.id}`
-                            )}
-                            onPress={() => void replaceIssue(issue)}
-                          >
-                            <LoadingButtonLabel
-                              loading={busyMatches(
-                                busy,
-                                `replace-issue:${issue.id}`
-                              )}
-                              label="다른 이슈"
-                              loadingLabel="검색 중"
-                            />
-                          </Button>
-                          <Button
-                            size="sm"
-                            isDisabled={
-                              selecting
-                                ? false
-                                : buttonBusyDisabled(
-                                    busy,
-                                    `select-issue:${issue.id}`
-                                  )
-                            }
-                            onPress={() => chooseIssue(issue)}
-                          >
-                            <LoadingButtonLabel
-                              loading={selecting}
-                              label="선택"
-                              loadingLabel={
-                                busy === `select-issue:${issue.id}:script`
-                                  ? "핵심 정리 중"
-                                  : "영상 확인 중"
-                              }
-                              progress={selecting ? progress : null}
-                            />
-                          </Button>
-                        </div>
-                      </div>
-                    )
-                  })}
-                </Card.Content>
-              ) : null}
             </Card>
           </>
         ) : null}
@@ -1149,8 +946,4 @@ function dateLabel(value: string) {
 
 function secondsLabel(value: number) {
   return `${Math.floor(value / 60)}:${String(Math.round(value % 60)).padStart(2, "0")}`
-}
-
-function issueKey(issue: RecommendedNewsIssue) {
-  return issue.articles[0]?.url || issue.title
 }

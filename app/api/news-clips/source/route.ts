@@ -120,6 +120,7 @@ export async function POST(request: Request) {
       channel: typeof body.channel === "string" ? body.channel : "",
       summary: typeof body.summary === "string" ? body.summary : "",
       kind: body.kind === "search" ? "search" : "youtube",
+      fresh: body.fresh === true,
       publishedAt: typeof body.publishedAt === "string" ? body.publishedAt : "",
       durationSeconds:
         typeof body.durationSeconds === "number" ? body.durationSeconds : 0,
@@ -170,7 +171,11 @@ export async function POST(request: Request) {
         ? "http 또는 https 영상 URL만 사용할 수 있습니다."
         : code === "image-conversion-failed"
           ? "이미지를 영상 화면으로 변환하지 못했습니다. 다른 파일을 선택해 주세요."
-          : "jpg, png, webp 이미지 또는 mp4, mov, mkv, webm 영상을 확인해 주세요."
+          : code === "unsupported-image"
+            ? "이미지는 jpg, png, webp, gif만 올릴 수 있고 30MB를 넘기면 등록되지 않습니다."
+            : code === "unsupported-video"
+              ? "영상은 mp4, mov, mkv, webm만 올릴 수 있고 4GB를 넘기면 등록되지 않습니다."
+              : "jpg, png, webp 이미지 또는 mp4, mov, mkv, webm 영상을 확인해 주세요."
     return NextResponse.json({ message }, { status: 400 })
   }
 }

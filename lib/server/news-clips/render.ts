@@ -566,10 +566,10 @@ async function renderNewsClipExclusive(
     folder,
     mode === "preview" ? "preview.mp4" : "final.mp4"
   )
-  const mixedVideo =
+  const playbackVideo =
     mode === "final" && finalPlaybackRate > 1
-      ? path.join(folder, "final-mixed.mp4")
-      : finalVideo
+      ? path.join(folder, "final-playback.mp4")
+      : joinedVideo
   const titleFrame = path.join(folder, `${prefix}title-frame.png`)
   const thumbnail = path.join(folder, "thumbnail.png")
   const cachePath = path.join(folder, `${prefix}render-cache.json`)
@@ -748,6 +748,10 @@ async function renderNewsClipExclusive(
       options.part === "hook" ||
       options.part === "lead" ||
       (project.productionMode === "report" && options.part === "body")
+    const retimePartCues = (cues: SubtitleCue[]) =>
+      retimeLockedSubtitleCuesToSpeech(cues, options.report!.scenes, {
+        sourcePlaybackRate: options.part === "body" ? sourcePlaybackRate : 1,
+      })
     // 서두: 승인해 잠근 배치만 칸 수까지 보존한다. 자동 생성 칸은 실제 TTS
     // 단어 정렬로 자연스럽게 다시 나누고, 수동 수정·합치기는 아래 merge에서 얹는다.
     if (options.part === "lead") {
@@ -766,7 +770,7 @@ async function renderNewsClipExclusive(
             )
           : lockedEdited
         return snapSubtitleCueTimes(
-          retimeLockedSubtitleCuesToSpeech(displayCues, options.report.scenes)
+          retimePartCues(displayCues)
         )
       }
       const lineCharacters = subtitleLineCharacterLimit(
@@ -803,7 +807,7 @@ async function renderNewsClipExclusive(
           )
         : lockedEdited
       return snapSubtitleCueTimes(
-        retimeLockedSubtitleCuesToSpeech(displayCues, options.report.scenes)
+        retimePartCues(displayCues)
       )
     }
     if (
@@ -823,7 +827,7 @@ async function renderNewsClipExclusive(
           )
         : lockedEdited
       return snapSubtitleCueTimes(
-        retimeLockedSubtitleCuesToSpeech(lockedForRender, options.report.scenes)
+        retimePartCues(lockedForRender)
       )
     }
     const localEdited = options.edited.map((cue) => ({
@@ -835,7 +839,7 @@ async function renderNewsClipExclusive(
     // 음성 실측으로 칸을 만든 뒤 한 줄 폭에 맞게 다시 나누면 시간이
     // 글자 비율로 바뀐다. 최종적으로 TTS 단어 경계에 다시 붙인다.
     const measured = snapSubtitleCueTimes(
-      retimeLockedSubtitleCuesToSpeech(
+      retimePartCues(
         layoutTimedSubtitleCues(
           applySubtitleTimingForRender(
             localEdited,
@@ -855,12 +859,13 @@ async function renderNewsClipExclusive(
                 ? lineCharacters
                 : automaticSubtitleCueCharacterLimit(settings.bodySubtitleText),
               preferredCaptionCharacters: lineCharacters,
+              sourcePlaybackRate:
+                options.part === "body" ? sourcePlaybackRate : 1,
             }
           ),
           settings.bodySubtitleText,
           { maxLines: preferSingleLine ? 1 : 2 }
-        ),
-        options.report.scenes
+        )
       )
     )
     // 영상 경계를 복구해 타임코드를 다시 만들더라도 사용자가 직접 고친 문구는
@@ -1085,6 +1090,8 @@ async function renderNewsClipExclusive(
     bgmVolume: effectiveProject.bgmVolume,
     bgmFile: settings.bgmFile,
     finalPlaybackRate,
+    // 배속은 내레이션·영상에만 적용하고 배경음악은 원배속으로 나중에 섞는다.
+    bgmMix: "native-speed-after-playback",
   })
   const hookSourceAss = path.join(folder, `${prefix}hook-source.ass`)
   const leadSourceAss = path.join(folder, `${prefix}lead-source.ass`)
@@ -1379,15 +1386,23 @@ async function renderNewsClipExclusive(
     renderCache.outputSignature !== outputSignature ||
     !(await exists(finalVideo))
   if (outputNeedsRender) {
-    await applyBgm(effectiveProject, settings, joinedVideo, mixedVideo)
-    if (mode === "final" && finalPlaybackRate > 1) {
+    if (playbackVideo !== joinedVideo) {
       await applyFinalPlaybackRate(
-        mixedVideo,
-        finalVideo,
+        joinedVideo,
+        playbackVideo,
         finalPlaybackRate,
         dimensions
       )
     }
+    await applyBgm(
+      effectiveProject,
+      settings,
+      playbackVideo,
+      finalVideo,
+      mode === "final"
+        ? finalPlaybackDuration(outputDurationSeconds, finalPlaybackRate)
+        : outputDurationSeconds
+    )
   }
   await progress(98, "음향 적용 완료")
   const renderedOutputDurationSeconds =
@@ -2794,13 +2809,15 @@ async function applyBgm(
   project: NewsClipProject,
   settings: NewsClipSettings,
   input: string,
-  output: string
+  output: string,
+  durationSeconds: number
 ) {
   const bgm = project.bgmEnabled ? publicFile(settings.bgmFile) : ""
   if (!bgm) {
     await copyFile(input, output)
     return
   }
+  const fadeOutStart = Math.max(0, durationSeconds - 0.5)
   await run(ffmpegBin(), [
     "-y",
     "-i",
@@ -2810,7 +2827,7 @@ async function applyBgm(
     "-i",
     bgm,
     "-filter_complex",
-    `[1:a]volume=${project.bgmVolume},afade=t=in:st=0:d=0.4,afade=t=out:st=${Math.max(0, project.outputDurationSeconds - 0.5)}:d=0.5[bgm];[0:a][bgm]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]`,
+    `[1:a]volume=${project.bgmVolume},afade=t=in:st=0:d=0.4,afade=t=out:st=${fadeOutStart}:d=0.5[bgm];[0:a][bgm]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]`,
     "-map",
     "0:v",
     "-map",

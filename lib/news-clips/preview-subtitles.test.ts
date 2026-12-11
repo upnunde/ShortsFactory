@@ -101,6 +101,51 @@ test("잠긴 수동 자막은 문구·시간을 유지하고 TTS 자동 칸은 �
   assert.equal(result[0]?.edited, true)
 })
 
+test("원본 시각이 고정된 합친 자막은 렌더와 편집 화면에서 같은 시간을 쓴다", () => {
+  const first: SubtitleCue = {
+    ...edited,
+    id: "quote-caption-scene-1-1",
+    sceneId: "scene-1",
+    start: 3,
+    end: 4,
+    sourceStart: 30,
+    sourceEnd: 31,
+    text: "첫 문구",
+    edited: false,
+  }
+  const second: SubtitleCue = {
+    ...first,
+    id: "quote-caption-scene-1-2",
+    start: 4,
+    end: 5,
+    sourceStart: 31,
+    sourceEnd: 32,
+    text: "둘째 문구",
+  }
+  const merged: SubtitleCue = {
+    ...first,
+    end: 5,
+    sourceEnd: 32,
+    text: "합친 뒤 수정한 문구",
+    edited: true,
+    mergedFrom: [first, second],
+  }
+  const result = preservePreviewSubtitleEdits(
+    [merged],
+    [
+      { ...first, start: 5, end: 6 },
+      { ...second, start: 6, end: 7 },
+    ],
+    true
+  )
+  assert.equal(result.length, 1)
+  assert.equal(result[0]?.text, merged.text)
+  assert.equal(result[0]?.start, 5)
+  assert.equal(result[0]?.end, 7)
+  assert.equal(result[0]?.sourceStart, 30)
+  assert.equal(result[0]?.sourceEnd, 32)
+})
+
 test("잠긴 본문에서도 현재 장면에서 제외된 이전 자막은 다시 붙이지 않는다", () => {
   const stale = {
     ...edited,

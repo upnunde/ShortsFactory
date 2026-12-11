@@ -59,6 +59,7 @@ import { normalizeSourcePlaybackRate } from "@/lib/news-clips/playback"
 import { normalizeNewsMediaMotion } from "@/lib/news-clips/video-fit"
 import { VIDEO_SUMMARY_SELECTION_ID } from "@/lib/news-clips/video-summary"
 import {
+  ensureUniqueSubtitleCueIds,
   fitTitleToLineLayouts,
   normalizeSubtitleCues,
   splitIntroTitleLines,
@@ -1676,7 +1677,12 @@ export function NewsClipsApp({
   }
 
   function newProject() {
-    setProject(freshNewsClipProject(project.profileId))
+    const next = freshNewsClipProject(project.profileId)
+    setProject({
+      ...next,
+      productionMode: project.productionMode,
+      sourceSelectionMode: project.sourceSelectionMode,
+    })
     setTranscriptDraft("")
     setIssueSearch(normalizeNewsIssueSearchState(null))
     setSourceSearch(normalizeNewsSourceSearchState(null))
@@ -1845,7 +1851,12 @@ export function NewsClipsApp({
       const sourceResponse = await fetch("/api/news-clips/source", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ url, kind: "youtube", jobId: runId }),
+        body: JSON.stringify({
+          url,
+          kind: "youtube",
+          jobId: runId,
+          fresh: true,
+        }),
       })
       const source = (await sourceResponse.json()) as NewsSource & {
         message?: string
@@ -1855,7 +1866,7 @@ export function NewsClipsApp({
       }
 
       updateOperationProgress(progressKey, runId, 100)
-      await finishDirectSource(source, originalInput, "URL", focus)
+      await finishDirectSource(source, originalInput, "URL", focus, true)
     } catch (error) {
       setNote(
         error instanceof Error
@@ -1902,26 +1913,13 @@ export function NewsClipsApp({
     source: NewsSource,
     query: string,
     sourceLabel: "URL" | "파일",
-    focus = ""
+    focus = "",
+    fresh = false
   ) {
     const selectedIssue = directSourceIssue(source)
-    // 관련 자료는 핵심 내용 분석에 필수가 아니므로 동시에 검색한다.
-    const relatedResultsPromise =
-      project.productionMode === "report" && selectedIssue.searchQuery
-        ? fetch(
-            `/api/news-clips/source?profileId=${encodeURIComponent(activeProfileId)}&query=${encodeURIComponent(selectedIssue.searchQuery)}&topic=${encodeURIComponent(selectedIssue.title)}&keywords=${encodeURIComponent(selectedIssue.keywords.join(","))}`
-          )
-            .then(async (response) => {
-              const body = (await response.json()) as {
-                results?: NewsSource[]
-              }
-              if (!response.ok || !body.results?.length) return []
-              return body.results.filter(
-                (candidate) => candidate.originalUrl !== source.originalUrl
-              )
-            })
-            .catch(() => [] as NewsSource[])
-        : Promise.resolve([] as NewsSource[])
+    const isReport = project.productionMode === "report"
+    // 넣은 주소와 다른 영상을 관련 자료로 섞지 않는다.
+    const relatedResultsPromise = Promise.resolve([] as NewsSource[])
     const sourceProject: NewsClipProject = {
       ...resetNewsClipProjectProgress(project, selectedIssue),
       source,
@@ -1941,6 +1939,23 @@ export function NewsClipsApp({
       status: "complete",
     })
     setProject(sourceProject)
+    if (isReport) {
+      setBusy(sourceLabel === "파일" ? "file-source:script" : "url-source:script")
+      setNote("영상에서 주요 내용을 읽고 대본을 작성하고 있습니다.")
+      try {
+        await writeReportFromSource(
+          sourceProject,
+          source,
+          focus.trim().slice(0, 300),
+          fresh
+        )
+      } catch (error) {
+        setStep("issue")
+        setFurthestStep("issue")
+        throw error
+      }
+      return
+    }
     if (sourceProject.sourceSelectionMode !== "video-summary") {
       advanceStep("angles")
     }
@@ -1974,7 +1989,9 @@ export function NewsClipsApp({
         source,
         selectedIssue,
         true,
-        focus.trim().slice(0, 300)
+        focus.trim().slice(0, 300),
+        fresh,
+        fresh
       )
     } catch (error) {
       // 자동 분석·초안이 실패하면 1번으로 되돌리고 원인을 보여 준다.
@@ -1982,6 +1999,78 @@ export function NewsClipsApp({
       setFurthestStep("issue")
       throw error
     }
+  }
+
+  async function writeReportFromSource(
+    sourceProject: NewsClipProject,
+    source: NewsSource,
+    focus: string,
+    fresh = false
+  ) {
+    const selectedIssue = sourceProject.selectedIssue
+    const response = await fetch("/api/news-clips/analyze", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        sourceId: source.id,
+        profileId: activeProfileId,
+        issueTitle: selectedIssue?.title ?? source.title,
+        issueKeywords: selectedIssue?.keywords ?? [],
+        issueReason: selectedIssue?.recommendationReason ?? "",
+        supportingSourceIds: [],
+        productionMode: "report",
+        directSource: true,
+        supplementalContext: focus,
+        reselect: true,
+        ...(fresh ? { fresh: true } : {}),
+      }),
+    })
+    const analysis = (await response.json()) as {
+      transcript?: NewsClipProject["transcript"]
+      candidates?: NewsClipCandidate[]
+      selectedCandidate?: NewsClipCandidate
+      detectedSilences?: NewsClipProject["detectedSilences"]
+      removedRanges?: NewsClipProject["removedRanges"]
+      keepRanges?: NewsClipProject["keepRanges"]
+      reportScript?: string
+      reportScenes?: NewsReportScene[]
+      sourceChannel?: string
+      sourceTitle?: string
+      message?: string
+    }
+    if (
+      !response.ok ||
+      !analysis.transcript ||
+      !analysis.candidates ||
+      !analysis.selectedCandidate
+    ) {
+      throw new Error(analysis.message || "대본을 만들지 못했습니다.")
+    }
+    const draft = prepareAutomaticDraft(
+      sourceProject,
+      source,
+      analysis.transcript,
+      analysis.candidates,
+      analysis.selectedCandidate,
+      analysis.detectedSilences ?? [],
+      analysis.reportScript ?? "",
+      analysis.reportScenes ?? [],
+      analysis.removedRanges ?? [],
+      analysis.keepRanges ?? [],
+      {
+        channel: analysis.sourceChannel,
+        title: analysis.sourceTitle,
+      }
+    )
+    const nextProject: NewsClipProject = {
+      ...draft,
+      subtitles: [],
+      subtitleTimingsLocked: false,
+    }
+    setProject(nextProject)
+    prewarmReportVisualAssets(nextProject)
+    advanceStep("script")
+    setNote("")
   }
 
   async function loadSupportingSourcesInBackground({
@@ -2076,7 +2165,8 @@ export function NewsClipsApp({
     selectedIssue: RecommendedNewsIssue | null,
     directSource: boolean,
     focus = "",
-    refresh = false
+    refresh = false,
+    fresh = false
   ) {
     const response = await fetch("/api/news-clips/angles", {
       method: "POST",
@@ -2090,7 +2180,8 @@ export function NewsClipsApp({
         issueContext: buildIssueAngleContext(selectedIssue),
         directSource,
         focus,
-        ...(refresh ? { refresh: true } : {}),
+        ...(refresh || fresh ? { refresh: true } : {}),
+        ...(fresh ? { fresh: true } : {}),
       }),
     })
     const body = (await response.json()) as {
@@ -2514,7 +2605,7 @@ export function NewsClipsApp({
             onPreviewChange={applySettingsPreview}
             onSaved={applySettingsPreview}
           />
-        ) : step === "angles" ? (
+        ) : step === "angles" && project.productionMode !== "report" ? (
           <AnglesStep
             angles={project.angleOptions}
             transcript={project.transcript}
@@ -2542,7 +2633,11 @@ export function NewsClipsApp({
             }
             historySave={historySaveProps}
           />
-        ) : step === "issue" || step === "source" ? (
+        ) : step === "issue" ||
+          step === "source" ||
+          (project.productionMode === "report" &&
+            step === "angles" &&
+            !project.reportScript.trim()) ? (
           <SourceStep
             mode="issue"
             profileId={profile.id}
@@ -2581,7 +2676,7 @@ export function NewsClipsApp({
             onIssueStepRequested={() => openStep("issue")}
             onNote={setNote}
             onBusy={setBusy}
-            onAnalyzed={async (source) => {
+            onAnalyzed={async (source, _transcript, _candidates, _selected, _mode, _silences, _script, _scenes, _removed, _keep, _meta, fresh) => {
               const sourceProject: NewsClipProject = {
                 ...project,
                 source,
@@ -2595,7 +2690,10 @@ export function NewsClipsApp({
                   sourceProject,
                   source,
                   project.selectedIssue,
-                  project.selectedIssue?.directSource === true
+                  project.selectedIssue?.directSource === true,
+                  "",
+                  false,
+                  fresh === true
                 )
               } catch (error) {
                 setNote(
@@ -2610,7 +2708,11 @@ export function NewsClipsApp({
           />
         ) : (
           <ReviewStep
-            mode={step as Exclude<NewsClipStep, "issue" | "source" | "angles">}
+            mode={
+              (project.productionMode === "report" && step === "angles"
+                ? "script"
+                : step) as Exclude<NewsClipStep, "issue" | "source" | "angles">
+            }
             project={project}
             settings={settings}
             expectedYoutubeChannelId={profile.youtubeChannelId}
@@ -3519,7 +3621,9 @@ function normalizeSavedNewsProject(
       : saved.subtitles
     : prepared.project.subtitles
   const subtitles = lockedSnapshot
-    ? lockedSnapshot.subtitles
+    ? prepared.reason
+      ? lockedSnapshot.subtitles
+      : prepared.project.subtitles
     : isBuildup2
       ? rebuiltSubtitles
       : reportScript !== savedReportScript && legacyEndCtaCues.length
@@ -3570,7 +3674,9 @@ function normalizeSavedNewsProject(
         ? saved.sourceCredit.slice(0, 120)
         : sourceCreditInputText(saved.source),
     reportScenes,
-    subtitles: Array.isArray(subtitles) ? subtitles : [],
+    subtitles: ensureUniqueSubtitleCueIds(
+      Array.isArray(subtitles) ? subtitles : []
+    ),
     subtitleTimingsLocked:
       saved.subtitleTimingsLocked === true ||
       (Array.isArray(subtitles) &&
@@ -3713,8 +3819,7 @@ function productionFormatKey(
 }
 
 function reportStepLabel(step: NewsClipStep) {
-  if (step === "issue") return "원문 내용 파악"
-  if (step === "angles") return "핵심 주제 선택"
+  if (step === "issue") return "원본 추가"
   if (step === "script") return "대본 작성"
   if (step === "preview") return "영상 검수"
   if (step === "final") return "최종본"
@@ -3737,6 +3842,7 @@ function visibleNewsClipSteps(
 ) {
   return NEWS_CLIP_STEPS.filter((item) => {
     if (item.id === "source" || item.id === "direction") return false
+    if (item.id === "angles" && project.productionMode === "report") return false
     const automaticVideoSummary =
       project.productionMode === "buildup2" &&
       project.sourceSelectionMode === "video-summary"
@@ -3750,10 +3856,14 @@ function visibleWorkflowStep(
   step: NewsClipStep,
   project?: Pick<
     NewsClipProject,
-    "productionMode" | "sourceSelectionMode"
+    "productionMode" | "sourceSelectionMode" | "reportScript"
   >
 ): NewsClipStep {
   if (step === "direction") return "preview"
+  // 보도형은 주제 선택을 거치지 않는다. 저장된 2번 화면은 대본 또는 원본 추가로 돌린다.
+  if (project?.productionMode === "report" && step === "angles") {
+    return project.reportScript?.trim() ? "script" : "issue"
+  }
   // 원본 선택은 이슈 단계 안의 내부 과정으로만 두고 사이드바에는 노출하지 않는다.
   if (step === "source") return "issue"
   if (

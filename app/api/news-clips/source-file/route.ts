@@ -1,7 +1,6 @@
 import { createReadStream } from "node:fs"
 import { stat } from "node:fs/promises"
 import path from "node:path"
-import { Readable } from "node:stream"
 
 import { readSource } from "@/lib/server/news-clips/source-store"
 
@@ -39,7 +38,43 @@ export async function GET(request: Request) {
   const start = range?.start ?? 0
   const end = range?.end ?? fileSize - 1
   const stream = createReadStream(localFile, { start, end })
-  return new Response(Readable.toWeb(stream) as ReadableStream<Uint8Array>, {
+  // 미리보기가 재생 위치를 바꾸면 이전 요청이 끊긴다.
+  // Readable.toWeb는 그때 컨트롤러를 다시 닫아 서버 예외가 되고 재생이 멈춘다.
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const close = () => {
+        try {
+          controller.close()
+        } catch {
+          // 클라이언트가 이미 연결을 닫은 경우다.
+        }
+      }
+      stream.on("data", (chunk) => {
+        try {
+          controller.enqueue(
+            typeof chunk === "string" ? new TextEncoder().encode(chunk) : chunk
+          )
+        } catch {
+          stream.destroy()
+        }
+      })
+      stream.on("end", close)
+      stream.on("error", () => {
+        try {
+          controller.error(new Error("source-file-read-failed"))
+        } catch {
+          stream.destroy()
+        }
+      })
+    },
+    cancel() {
+      stream.destroy()
+    },
+  })
+  request.signal.addEventListener("abort", () => stream.destroy(), {
+    once: true,
+  })
+  return new Response(body, {
     status: range ? 206 : 200,
     headers: {
       "Accept-Ranges": "bytes",

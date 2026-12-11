@@ -153,11 +153,44 @@ function titleAvailableWidth(layout: NewsTextLayout) {
 // Pretendard 한글 실제 폭 ≈ 1em. 0.9면 줄에 글자를 너무 많이 넣어 ASS에서 화면을 넘는다.
 const TEXT_GLYPH_WIDTH_RATIO = 1.05
 
+/** 저장·부분 재생성·줄 분리로 겹친 ID만 고치고 문구와 시간은 그대로 둔다. */
+export function ensureUniqueSubtitleCueIds(cues: SubtitleCue[]): SubtitleCue[] {
+  const reserved = new Set(cues.map((cue) => cue.id))
+  const used = new Set<string>()
+  const withId = (cue: SubtitleCue, id: string): SubtitleCue => ({
+    ...cue,
+    id,
+    ...(cue.mergedFrom?.length
+      ? {
+          mergedFrom: cue.mergedFrom.map((part) =>
+            part.id === cue.id ? withId(part, id) : part
+          ),
+        }
+      : {}),
+  })
+  return cues.map((cue) => {
+    if (!used.has(cue.id)) {
+      used.add(cue.id)
+      return cue
+    }
+    const base = `${cue.id}--${cue.sceneId || "cue"}`
+    let id = base
+    let suffix = 2
+    while (reserved.has(id) || used.has(id)) {
+      id = `${base}-${suffix++}`
+    }
+    used.add(id)
+    return withId(cue, id)
+  })
+}
+
 export function normalizeSubtitleCues(
   cues: SubtitleCue[],
   layout: NewsTextLayout
 ): SubtitleCue[] {
-  return layoutSubtitleCues(mergeSubtitleSentenceCues(cues), layout)
+  return ensureUniqueSubtitleCueIds(
+    layoutSubtitleCues(mergeSubtitleSentenceCues(cues), layout)
+  )
 }
 
 /**
@@ -175,7 +208,7 @@ export function layoutTimedSubtitleCues(
     maxLines === 1
       ? normalizeText(value)
       : wrapSubtitleChunkToTwoLines(value, layout, lineLimit)
-  return cues.flatMap((cue) => {
+  const laidOut = cues.flatMap((cue) => {
     const raw = cue.text.replace(/\r\n/g, "\n").trim()
     if (!raw) return []
 
@@ -245,6 +278,7 @@ export function layoutTimedSubtitleCues(
       }
     })
   })
+  return ensureUniqueSubtitleCueIds(laidOut)
 }
 
 function layoutSubtitleCues(cues: SubtitleCue[], layout: NewsTextLayout) {
@@ -689,6 +723,46 @@ function wrapSubtitleChunkToTwoLines(
   return wrapLongTokenToTwoLines(normalized, lineLimit, subtitleUnits)
 }
 
+/**
+ * 관형사·수사와 그 피수식어(여러 가지, 두 명, 이런 식)는 글자 수가 차도
+ * 한가운데서 끊지 않는다. `한 것은`처럼 절을 여는 의존명사는 여기서 막지 않는다.
+ */
+export function splitsOpenConstituent(left: string, right: string) {
+  const current = boundaryWord(left, "last")
+  const next = boundaryWord(right, "first")
+  if (!current || !next) return false
+  if (QUANTIFIER_DETERMINER.test(current)) return true
+  return /^(?:한|\d+)$/u.test(current) && COUNTER_NOUN.test(next)
+}
+
+const QUANTIFIER_DETERMINER =
+  /^(?:여러|모든|각|매|온|온갖|어떤|무슨|이런|그런|저런|이러한|그러한|저러한|아무|어느|웬|새|헌|옛|첫|순|다른|그|이|저|두|세|네|다섯|여섯|일곱|여덟|아홉|열|스무|몇|두어|서너|하나|둘|셋|넷)$/u
+
+const COUNTER_NOUN =
+  /^(?:가지|명|개|번|마리|권|잔|장|벌|건|차례|대|채|켤레|자루|그루|송이|살|시|분|초|원|배|호|편|쪽|식|점)(?:로|으로|은|는|이|가|을|를|의|도|만|씩|짜리|에게|께|에서|부터|까지)?$/u
+
+function boundaryWord(value: string, edge: "first" | "last") {
+  const words = normalizeText(value)
+    .split(" ")
+    .map((word) => word.replace(/^[,.;:!?。！？"'“”‘’()[\]{}]+|[,.;:!?。！？"'“”‘’()[\]{}]+$/gu, ""))
+    .filter(Boolean)
+  return edge === "first" ? words[0] ?? "" : words.at(-1) ?? ""
+}
+
+function handOffOpenModifier(current: string, incoming: string) {
+  const words = current.split(" ").filter(Boolean)
+  const carried: string[] = []
+  while (words.length > 0) {
+    const head = carried[0] ?? incoming
+    if (!splitsOpenConstituent(words[words.length - 1]!, head)) break
+    carried.unshift(words.pop()!)
+  }
+  return {
+    closed: words.join(" "),
+    next: [...carried, incoming].join(" "),
+  }
+}
+
 function subtitleLineBreakPenalty(
   first: string,
   second: string,
@@ -697,6 +771,7 @@ function subtitleLineBreakPenalty(
   const left = normalizeText(first)
   const right = normalizeText(second)
   let penalty = 0
+  if (splitsOpenConstituent(left, right)) penalty += lineLimit * 24
   if (
     isShortSubtitleOrphan(left, lineLimit) &&
     !continuesPurposeModifierOnNextLine(left, right)
@@ -926,8 +1001,9 @@ function splitByWords(
       current = candidate
       continue
     }
-    chunks.push(current)
-    current = word
+    const handed = handOffOpenModifier(current, word)
+    if (handed.closed) chunks.push(handed.closed)
+    current = handed.next
   }
   if (current) chunks.push(current)
   return balanceChunkBoundaries(

@@ -3,6 +3,7 @@ import test from "node:test"
 
 import {
   activeReportScenes,
+  assembleReportPartScenes,
   newsClipPlaybackOrder,
   newsOptionalPartEnabled,
   partitionSubtitlesByPart,
@@ -343,7 +344,7 @@ test("레거시 보도형도 장면 위치가 아닌 저장 ID로 서두를 복�
   )
 })
 
-test("마지막 본문 ID로 잘못 저장된 CTA 질문도 마무리 자막으로 복원한다", () => {
+test("본문 장면에 넣은 질문은 마무리 자막으로 옮기지 않는다", () => {
   const cues = [
     {
       id: "body-last",
@@ -381,11 +382,69 @@ test("마지막 본문 ID로 잘못 저장된 CTA 질문도 마무리 자막으�
 
   assert.deepEqual(
     parts.body.map((cue) => cue.id),
-    ["body-last"]
+    ["body-last", "legacy-question"]
   )
   assert.deepEqual(
     parts.outro.map((cue) => cue.id),
-    ["legacy-question", "end-cta-2"]
+    ["end-cta-2"]
+  )
+})
+
+test("본문에 추가한 문장은 서두와 마무리로 다시 나뉘지 않는다", () => {
+  const scenes = assembleReportPartScenes({
+    lead: "서두만 있는 문장이야.",
+    body: "본문 첫 문장이야. 이 대응을 어떻게 생각해? 새 본문 문장이야.",
+    outro: "댓글로 남겨줘.",
+    scenes: [
+      {
+        id: "report-lead-1",
+        narration: "서두만 있는 문장이야.",
+        part: "lead",
+        visual: "source",
+        sourceId: "source-1",
+        sourceStart: 1,
+        sourceEnd: 4,
+      },
+      {
+        id: "report-body-1",
+        narration: "본문 첫 문장이야.",
+        part: "body",
+        visual: "source",
+        sourceId: "source-1",
+        sourceStart: 4,
+        sourceEnd: 8,
+      },
+      {
+        id: "end-cta",
+        narration: "댓글로 남겨줘.",
+        part: "outro",
+        visual: "source",
+        sourceId: "source-1",
+        sourceStart: 8,
+        sourceEnd: 11,
+      },
+    ],
+    transcript: [],
+    sourceStart: 0,
+    sourceEnd: 20,
+    sourceId: "source-1",
+  })
+
+  assert.deepEqual(
+    scenes
+      .filter((scene) => scene.part === "lead")
+      .map((scene) => scene.narration),
+    ["서두만 있는 문장이야."]
+  )
+  assert.deepEqual(
+    scenes
+      .filter((scene) => scene.part === "body")
+      .map((scene) => scene.narration),
+    ["본문 첫 문장이야.", "이 대응을 어떻게 생각해?", "새 본문 문장이야."]
+  )
+  assert.equal(
+    scenes.find((scene) => scene.part === "outro")?.narration,
+    "댓글로 남겨줘."
   )
 })
 

@@ -14,7 +14,11 @@ import {
   REPORT_PLACEHOLDER_SOURCE_ID,
   reportPlaceholderSourceRecord,
 } from "@/lib/server/news-clips/report-placeholder-source"
-import { findReusableDownloadedSource } from "@/lib/server/news-clips/source-cache"
+import { pickDownloadedSubtitleFile } from "@/lib/server/news-clips/downloaded-subtitle"
+import {
+  discardDerivedAnalysis,
+  findReusableDownloadedSource,
+} from "@/lib/server/news-clips/source-cache"
 import type { WikimediaCommonsImage } from "@/lib/server/news-clips/wikimedia-commons"
 import {
   youtubeSubtitleDownloadArgs,
@@ -256,10 +260,15 @@ export async function createRemoteSource(input: {
   viewCount?: number
   commentCount?: number
   searchMetrics?: NewsCandidateMetrics | null
+  /** 같은 URL이라도 이전 분석 결과를 재사용하지 않는다. */
+  fresh?: boolean
 }) {
   const url = safeHttpUrl(input.url)
   if (!url) throw new Error("invalid-url")
   const reusable = await findReusableDownloadedSource(url, root)
+  if (reusable && input.fresh) {
+    await discardDerivedAnalysis(path.join(root, reusable.id))
+  }
   if (reusable) {
     const next: NewsSource = {
       ...reusable,
@@ -428,13 +437,10 @@ async function copyDownloadedSubtitle(folder: string) {
   } catch {
     return false
   }
-  const downloadedSubtitle = files
-    .filter(
-      (file) =>
-        file.startsWith("source.") &&
-        subtitleExtensions.has(path.extname(file).toLowerCase())
-    )
-    .sort((left, right) => subtitleRank(left) - subtitleRank(right))[0]
+  const downloadedSubtitle = pickDownloadedSubtitleFile(
+    files,
+    await readDownloadedVideoId(folder)
+  )
   if (!downloadedSubtitle) return false
   const extension = path.extname(downloadedSubtitle).toLowerCase()
   await copyFile(
@@ -462,11 +468,15 @@ function ytDlpBins() {
   return [...new Set(bins)]
 }
 
-function subtitleRank(file: string) {
-  const normalized = file.toLowerCase()
-  if (/\.ko(?:[-_.]|$)/.test(normalized)) return 0
-  if (/\.en(?:[-_.]|$)/.test(normalized)) return 1
-  return 2
+async function readDownloadedVideoId(folder: string) {
+  try {
+    const value = JSON.parse(
+      await readFile(path.join(folder, "source.info.json"), "utf8")
+    ) as { id?: unknown }
+    return typeof value.id === "string" ? value.id.trim() : ""
+  } catch {
+    return ""
+  }
 }
 
 export async function readSource(id: string) {
@@ -526,13 +536,10 @@ async function readFirstTranscriptFile(filenames: string[]) {
 
 async function findDownloadedTranscriptFilename(folder: string) {
   try {
-    return (await readdir(folder))
-      .filter(
-        (file) =>
-          file.startsWith("source.") &&
-          subtitleExtensions.has(path.extname(file).toLowerCase())
-      )
-      .sort((left, right) => subtitleRank(left) - subtitleRank(right))[0]
+    return pickDownloadedSubtitleFile(
+      await readdir(folder),
+      await readDownloadedVideoId(folder)
+    )
   } catch {
     return undefined
   }

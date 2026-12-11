@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { existsSync } from "node:fs"
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
@@ -7,6 +8,7 @@ import test from "node:test"
 import type { NewsSource } from "../../news-clips/types.ts"
 import {
   canonicalSourceUrl,
+  discardDerivedAnalysis,
   findReusableDownloadedSource,
 } from "./source-cache.ts"
 
@@ -69,6 +71,25 @@ test("실제 영상 파일이 남아 있는 동일 URL 소스만 재사용한다
 
     assert.equal(reusable?.id, cachedId)
     assert.equal(reusable?.localFile, cachedFile)
+  } finally {
+    await rm(storageRoot, { recursive: true, force: true })
+  }
+})
+
+test("같은 원본을 다시 분석하면 이전 각도·대본 캐시를 지운다", async () => {
+  const storageRoot = await mkdtemp(path.join(tmpdir(), "news-source-cache-"))
+  const folder = path.join(storageRoot, "44444444-4444-4444-8444-444444444444")
+  try {
+    await mkdir(folder, { recursive: true })
+    await writeFile(path.join(folder, "analysis.json"), '{"reportScript":"옛 대본"}')
+    await writeFile(path.join(folder, "angles.json"), '{"angles":[]}')
+    await writeFile(path.join(folder, "source.mp4"), "video")
+
+    await discardDerivedAnalysis(folder)
+
+    assert.equal(existsSync(path.join(folder, "analysis.json")), false)
+    assert.equal(existsSync(path.join(folder, "angles.json")), false)
+    assert.equal(existsSync(path.join(folder, "source.mp4")), true)
   } finally {
     await rm(storageRoot, { recursive: true, force: true })
   }

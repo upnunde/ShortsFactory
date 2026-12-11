@@ -35,6 +35,7 @@ export async function POST(request: Request) {
     directSource?: unknown
     focus?: unknown
     refresh?: unknown
+    fresh?: unknown
   } | null
   const productionMode =
     body?.productionMode === "buildup2" ? "buildup2" : "report"
@@ -47,6 +48,7 @@ export async function POST(request: Request) {
   const issueContext = normalizeIssueContext(body?.issueContext)
   const focus =
     typeof body?.focus === "string" ? body.focus.trim().slice(0, 300) : ""
+  const fresh = body?.fresh === true
   const sourceId = typeof body?.sourceId === "string" ? body.sourceId : ""
   let source = await readSource(sourceId)
   if (!source || !source.approved) {
@@ -125,7 +127,7 @@ export async function POST(request: Request) {
       })
     )
     .digest("hex")
-  if (body?.refresh !== true) {
+  if (body?.refresh !== true && !fresh) {
     const cached = await readAnglesCache(source.id)
     if (
       cached &&
@@ -186,7 +188,7 @@ export async function POST(request: Request) {
         sourceChannel: source.channel,
         sourceTitle: source.title,
       }
-      await writeAnglesCache(source.id, result)
+      if (!fresh) await writeAnglesCache(source.id, result)
       return NextResponse.json({ ...result, cached: false })
     }
     const [angles, detectedSilences] = await Promise.all([
@@ -215,9 +217,22 @@ export async function POST(request: Request) {
       sourceChannel: source.channel,
       sourceTitle: source.title,
     }
-    await writeAnglesCache(source.id, result)
+    if (!fresh) await writeAnglesCache(source.id, result)
     return NextResponse.json({ ...result, cached: false })
-  } catch {
+  } catch (error) {
+    const code = error instanceof Error ? error.message : ""
+    if (code === "no-credit") {
+      return NextResponse.json(
+        { message: "클로드 크레딧이 없습니다. 충전한 뒤 링크를 다시 넣어 주세요." },
+        { status: 402 }
+      )
+    }
+    if (code === "no-key" || code === "rejected-key") {
+      return NextResponse.json(
+        { message: "클로드 키를 확인하지 못했습니다." },
+        { status: 401 }
+      )
+    }
     return NextResponse.json(
       {
         message:

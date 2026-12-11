@@ -34,7 +34,12 @@ import {
   mergeTranscriptSegmentWithNext,
   updateTranscriptSegmentText,
 } from "./transcript.ts"
-import type { NewsReportScene, TranscriptSegment } from "./types.ts"
+import {
+  mergeSubtitleCueWithNext,
+  updateEditedSubtitleCue,
+} from "./text-layout.ts"
+import { defaultNewsClipSettings } from "./types.ts"
+import type { NewsReportScene, SubtitleCue, TranscriptSegment } from "./types.ts"
 
 const transcript: TranscriptSegment[] = [
   {
@@ -871,6 +876,125 @@ test("잠긴 자막은 미리보기를 다시 만들어도 문구와 구간 개�
   assert.equal(rendered[1]?.end, 4)
 })
 
+test("원본 음성 자막을 합치고 문구를 고쳐도 다음 자막의 확정 시간은 유지된다", () => {
+  const scene = {
+    id: "buildup2-quote",
+    narration: "",
+    audioMode: "original" as const,
+    visual: "quote" as const,
+    sourceStart: 100,
+    sourceEnd: 110,
+    start: 7,
+    end: 17,
+    alignment: [
+      { text: "헌정사", start: 0.2, end: 0.6 },
+      { text: "최초라는", start: 0.7, end: 1 },
+      { text: "좋은", start: 1.1, end: 1.4 },
+      { text: "게", start: 1.5, end: 1.6 },
+      { text: "아닙니다.", start: 1.7, end: 2.1 },
+      { text: "다음", start: 4.4, end: 4.8 },
+      { text: "문장입니다.", start: 4.9, end: 5.5 },
+    ],
+  }
+  const cue = (
+    id: string, text: string, sourceStart: number, sourceEnd: number
+  ): SubtitleCue => ({
+    id,
+    sceneId: scene.id,
+    text,
+    sourceStart,
+    sourceEnd,
+    start: 7 + sourceStart - 100,
+    end: 7 + sourceEnd - 100,
+    emphasis: [],
+    emphasisColor: "yellow",
+  })
+  const original = [
+    cue("first", "헌정사 최초라는", 100.2, 101),
+    cue("second", "좋은 게 아닙니다.", 101.1, 102.1),
+    cue("third", "다른 말로 고쳤어.", 104.4, 105.5),
+  ]
+  const merged = mergeSubtitleCueWithNext(
+    original, "first", defaultNewsClipSettings.bodySubtitleText
+  )
+  const edited = updateEditedSubtitleCue(
+    merged, "first", "수정한 문구로\n합쳤습니다.",
+    defaultNewsClipSettings.bodySubtitleText
+  )
+  const rendered = retimeLockedSubtitleCuesToSpeech(edited, [scene])
+
+  assert.deepEqual(
+    rendered.map(({ id, text, start, end }) => ({ id, text, start, end })),
+    [
+      { id: "first", text: "수정한 문구로\n합쳤습니다.", start: 7.2, end: 9.1 },
+      { id: "third", text: "다른 말로 고쳤어.", start: 11.4, end: 12.5 },
+    ]
+  )
+  assert.deepEqual(rendered[0]?.mergedFrom, original.slice(0, 2))
+})
+
+test("삭제 구간 뒤 원본 자막도 원본 시각과 배속으로만 출력 시간을 정한다", () => {
+  const scene = {
+    id: "buildup2-quote-cut-2",
+    narration: "",
+    audioMode: "original" as const,
+    visual: "quote" as const,
+    sourceStart: 640,
+    sourceEnd: 646,
+    start: 10,
+    end: 14,
+    alignment: [{ text: "음성의 원문", start: 0, end: 4 }],
+  }
+  const cue: SubtitleCue = {
+    id: "saved-merged",
+    sceneId: scene.id,
+    text: "합친 뒤 고친 문구",
+    sourceStart: 640.6,
+    sourceEnd: 643,
+    start: 99,
+    end: 100,
+    edited: true,
+    emphasis: [],
+    emphasisColor: "yellow",
+  }
+  const rendered = retimeLockedSubtitleCuesToSpeech([cue], [scene], {
+    sourcePlaybackRate: 1.5,
+  })
+  assert.equal(rendered[0]?.start, 10.4)
+  assert.equal(rendered[0]?.end, 12)
+  assert.equal(rendered[0]?.text, cue.text)
+})
+
+test("배속 자막을 처음 생성할 때도 원본 시각은 배속 전 값으로 저장한다", () => {
+  const scene: NewsReportScene = {
+    id: "rate-quote",
+    narration: "",
+    audioMode: "original",
+    visual: "quote",
+    sourceStart: 100,
+    sourceEnd: 106,
+  }
+  const words = [
+    { text: "원본", start: 101.2, end: 102, speaker: "a" },
+    { text: "시각입니다.", start: 102.2, end: 104.5, speaker: "a" },
+  ]
+  const cues = reportSubtitles([scene], undefined, undefined, [{
+    id: "source-speech",
+    text: "원본 시각입니다.",
+    start: 101.2,
+    end: 104.5,
+    speaker: "a",
+    words,
+  }], { sourcePlaybackRate: 1.5 })
+  assert.equal(cues[0]?.sourceStart, 101.2)
+  assert.equal(cues[0]?.sourceEnd, 104.5)
+  const rendered = retimeLockedSubtitleCuesToSpeech(
+    cues, [{ ...scene, start: 0, end: 4 }], { sourcePlaybackRate: 1.5 }
+  )
+  assert.equal(rendered[0]?.start, 0.8)
+  assert.equal(rendered[0]?.end, 3)
+})
+
 test("보도형 잠긴 자막은 문구와 줄바꿈을 유지하며 실제 TTS 단어 시간에 붙는다", () => {
   const scene: NewsReportScene & {
     start: number
@@ -963,6 +1087,124 @@ test("연속 TTS 장면 경계는 숫자 발음이 늘어나도 다음 문장의
   )
 
   assert.deepEqual(boundaries, [0, 7, 15, 20])
+})
+
+test("다음 장면의 숫자 발음이 달라도 이전 문장 끝에서 장면을 나눈다", () => {
+  const boundaries = continuousSpeechWordBoundaries(
+    [
+      "수치는 1,381대 중 29대였어.",
+      "심지어 이 기계들은 이미 총선과 대선, 지방선거에까지 그대로 투입됐지.",
+      "혈세 147억 원을 쓰고도 문제였어.",
+    ],
+    [
+      "수치는",
+      "천삼백팔십일",
+      "대",
+      "중",
+      "스물아홉",
+      "대였어.",
+      "심지어",
+      "이",
+      "기계들은",
+      "이미",
+      "총선과",
+      "대선,",
+      "지방선거에까지",
+      "그대로",
+      "투입됐지.",
+      "혈세",
+      "백사십칠억",
+      "원을",
+      "쓰고도",
+      "문제였어.",
+    ].map((text) => ({ text }))
+  )
+
+  assert.deepEqual(boundaries, [0, 6, 15, 20])
+})
+
+test("현재 대본과 맞지 않는 오래된 sceneId는 자막 순서로 다시 배치한다", () => {
+  const scenes = [
+    {
+      id: "combined-scene",
+      narration: "첫 내용이야. 감사원 감사 결과, 정상은 2%였어.",
+      part: "body" as const,
+      audioMode: "tts" as const,
+      visualMode: "source" as const,
+      visual: "source" as const,
+      sourceStart: 0,
+      sourceEnd: 4,
+      start: 0,
+      end: 4,
+      alignment: [
+        { text: "첫", start: 0.1, end: 0.4 },
+        { text: "내용이야.", start: 0.5, end: 0.9 },
+        { text: "감사원", start: 1.2, end: 1.5 },
+        { text: "감사", start: 1.6, end: 1.8 },
+        { text: "결과,", start: 1.9, end: 2.2 },
+        { text: "정상은", start: 2.4, end: 2.7 },
+        { text: "이", start: 2.8, end: 2.9 },
+        { text: "퍼센트였어.", start: 3, end: 3.6 },
+      ],
+    },
+    {
+      id: "next-scene",
+      narration: "더 심각한 건 부실 처리 과정이지.",
+      part: "body" as const,
+      audioMode: "tts" as const,
+      visualMode: "source" as const,
+      visual: "source" as const,
+      sourceStart: 4,
+      sourceEnd: 7,
+      start: 4,
+      end: 7,
+      alignment: [
+        { text: "더", start: 0.1, end: 0.2 },
+        { text: "심각한", start: 0.3, end: 0.7 },
+        { text: "건", start: 0.8, end: 0.9 },
+        { text: "부실", start: 1.1, end: 1.4 },
+        { text: "처리", start: 1.5, end: 1.8 },
+        { text: "과정이지.", start: 1.9, end: 2.4 },
+      ],
+    },
+  ]
+  const cue = (
+    id: string,
+    sceneId: string,
+    text: string,
+    start: number,
+    end: number
+  ) => ({
+    id,
+    sceneId,
+    text,
+    start,
+    end,
+    emphasis: [],
+    emphasisColor: "yellow" as const,
+  })
+  const rendered = retimeLockedSubtitleCuesToSpeech(
+    [
+      cue("caption-1", "combined-scene", "첫 내용이야.", 0, 1),
+      // 장면 병합 전 ID가 남아 있지만 문구는 현재 첫 장면의 내용이다.
+      cue("caption-2", "next-scene", "감사원 감사 결과,", 1, 2),
+      cue("caption-3", "next-scene", "정상은 2%였어.", 2, 4),
+      cue("caption-4", "next-scene", "더 심각한 건", 4, 5),
+      cue("caption-5", "next-scene", "부실 처리 과정이지.", 5, 7),
+    ],
+    scenes
+  )
+
+  assert.deepEqual(
+    rendered.map((item) => [item.text, item.start, item.end]),
+    [
+      ["첫 내용이야.", 0.1, 0.9],
+      ["감사원 감사 결과,", 1.2, 2.2],
+      ["정상은 2%였어.", 2.4, 3.6],
+      ["더 심각한 건", 4.1, 4.9],
+      ["부실 처리 과정이지.", 5.1, 6.4],
+    ]
+  )
 })
 
 test("표시 숫자가 발음 어절로 늘어나도 검수 문구를 유지하며 단어 시간에 붙인다", () => {
@@ -1997,6 +2239,36 @@ test("짧은 호흡이어도 조사와 의존 서술어 사이를 가르지 않�
 
   assert.ok(cues.every((cue) => !/이재명$/u.test(cue.text)))
   assert.ok(cues.some((cue) => /이재명 맞서/.test(cue.text)))
+  assert.equal(cues.map((cue) => cue.text).join(" "), words.join(" "))
+})
+
+test("수식어와 단위명사는 글자 수 한도 때문에 갈라지지 않는다", () => {
+  const words =
+    "우월적 지위를 이용한 여러 가지 불공정 행위들로 인해서 두 명이나 피해를 봤습니다.".split(
+      " "
+    )
+  const cues = subtitleCuesFromSpeechAlignment(
+    {
+      id: "quantifier-phrase",
+      narration: "",
+      visual: "source",
+      sourceStart: 0,
+      sourceEnd: 8,
+      start: 0,
+      end: 8,
+      alignment: words.map((text, index) => ({
+        text,
+        start: index * 0.45,
+        end: index * 0.45 + 0.4,
+      })),
+    },
+    { maxCharacters: 14, preferredCharacters: 14 }
+  )
+
+  assert.ok(cues.every((cue) => !/(?:여러|두)$/u.test(cue.text)))
+  assert.ok(cues.every((cue) => !/^(?:가지|명)/u.test(cue.text)))
+  assert.ok(cues.some((cue) => cue.text.includes("여러 가지")))
+  assert.ok(cues.some((cue) => cue.text.includes("두 명")))
   assert.equal(cues.map((cue) => cue.text).join(" "), words.join(" "))
 })
 

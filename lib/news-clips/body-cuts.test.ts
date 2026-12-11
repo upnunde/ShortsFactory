@@ -3,6 +3,7 @@ import test from "node:test"
 
 import {
   applyBuildupBodyCuts,
+  pruneOrphanBuildupBodyCuts,
   remapSubtitlesAfterBodyCut,
   remapSubtitlesAfterBodyRestore,
   restoreSubtitlesAfterBodyRestore,
@@ -81,6 +82,78 @@ test("본문 중간 구간을 삭제하면 앞·뒤 quote와 연속 keep을 만�
     plan.scenes.find((scene) => scene.id === "buildup2-quote-cut-2")?.crop,
     scenes[1]?.crop
   )
+})
+
+test("보존 자막과 겹치지 않는 quote-cut만 제거한다", () => {
+  const plan = applyBuildupBodyCuts(scenes, { start: 10, end: 30 }, [
+    manualCut("cut-1", 12, 18),
+    manualCut("cut-2", 22, 26),
+  ])
+  const bounded = pruneOrphanBuildupBodyCuts(plan.scenes, plan.keepRanges, [
+    { start: 18.5, end: 21.5 },
+  ])
+
+  assert.equal(bounded.changed, true)
+  assert.deepEqual(
+    bounded.scenes
+      .filter((scene) => scene.id.startsWith("buildup2-quote"))
+      .map(({ id, sourceStart, sourceEnd }) => ({
+        id,
+        sourceStart,
+        sourceEnd,
+      })),
+    [
+      {
+        id: "buildup2-quote-cut-2",
+        sourceStart: 18,
+        sourceEnd: 22,
+      },
+    ]
+  )
+  assert.deepEqual(bounded.keepRanges, [
+    { sourceStart: 18, sourceEnd: 22, outputStart: 0, outputEnd: 4 },
+  ])
+})
+
+test("cue 없는 중간 quote-cut은 제거하되 cue-bearing 조각의 여백과 내부 호흡은 유지한다", () => {
+  const plan = applyBuildupBodyCuts(scenes, { start: 10, end: 30 }, [
+    manualCut("cut-1", 14, 16),
+    manualCut("cut-2", 20, 22),
+  ])
+  const bounded = pruneOrphanBuildupBodyCuts(plan.scenes, plan.keepRanges, [
+    { start: 11, end: 12 },
+    { start: 13, end: 13.5 },
+    { start: 23, end: 28 },
+  ])
+
+  assert.deepEqual(
+    bounded.scenes
+      .filter((scene) => scene.id.startsWith("buildup2-quote"))
+      .map(({ id, sourceStart, sourceEnd }) => ({
+        id,
+        sourceStart,
+        sourceEnd,
+      })),
+    [
+      { id: "buildup2-quote-cut-1", sourceStart: 10, sourceEnd: 14 },
+      { id: "buildup2-quote-cut-3", sourceStart: 22, sourceEnd: 30 },
+    ]
+  )
+  assert.deepEqual(bounded.keepRanges, [
+    { sourceStart: 10, sourceEnd: 14, outputStart: 0, outputEnd: 4 },
+    { sourceStart: 22, sourceEnd: 30, outputStart: 4, outputEnd: 12 },
+  ])
+})
+
+test("신뢰할 source range가 없으면 기존 quote-cut을 보존한다", () => {
+  const plan = applyBuildupBodyCuts(scenes, { start: 10, end: 30 }, [
+    manualCut("cut-1", 16, 20),
+  ])
+  const bounded = pruneOrphanBuildupBodyCuts(plan.scenes, plan.keepRanges, [])
+
+  assert.equal(bounded.changed, false)
+  assert.equal(bounded.scenes, plan.scenes)
+  assert.equal(bounded.keepRanges, plan.keepRanges)
 })
 
 test("삭제한 발화는 자막에서 빠지고 뒤 자막은 삭제 길이만큼 당겨진다", () => {

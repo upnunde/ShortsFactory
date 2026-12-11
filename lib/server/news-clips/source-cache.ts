@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process"
 import { existsSync } from "node:fs"
-import { readFile, readdir, stat } from "node:fs/promises"
+import { readFile, readdir, rm, stat } from "node:fs/promises"
 import path from "node:path"
 
 import type { NewsSource } from "../../news-clips/types.ts"
@@ -73,6 +73,14 @@ export async function findReusableDownloadedSource(
     }
   }
   return null
+}
+
+/** 같은 영상을 다시 분석할 때 이전 각도·대본 결과를 남기지 않는다. */
+export async function discardDerivedAnalysis(folder: string) {
+  await Promise.all([
+    rm(path.join(folder, "analysis.json"), { force: true }),
+    rm(path.join(folder, "angles.json"), { force: true }),
+  ])
 }
 
 async function rankFoldersByRecent(

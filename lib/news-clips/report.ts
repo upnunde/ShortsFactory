@@ -4,6 +4,7 @@ import {
   unscaleQuoteTimelineSeconds,
 } from "./playback.ts"
 import { snapSourceRangeToSpeech } from "./speech-bounds.ts"
+import { splitsOpenConstituent } from "./text-layout.ts"
 import { clearLegacyAutomaticCaptionBoundaries } from "./transcript.ts"
 import type {
   NewsReportAudioMode,
@@ -1002,6 +1003,7 @@ export function reportSubtitles(
         {
           maxCharacters: options.maxCaptionCharacters,
           preferredCharacters: options.preferredCaptionCharacters,
+          sourcePlaybackRate,
         }
       )
       if (quoteCues.length) return quoteCues
@@ -1029,7 +1031,7 @@ export function reportSubtitles(
           ? `end-cta-${textIndex + 1}`
           : usesPhraseIds
             ? `report-phrase-${phraseIndex}`
-            : `report-caption-${sceneIndex + 1}-${textIndex + 1}`,
+            : `report-caption-${scene.id}-${textIndex + 1}`,
         sceneId: scene.id,
         start: round(start),
         end: round(end),
@@ -1081,30 +1083,47 @@ export function continuousSpeechWordBoundaries(
       .map(speechMatchKey)
       .filter(Boolean)
       .slice(0, 4)
+    const previousClosing = narrations[sceneIndex - 1]!
+      .split(/\s+/)
+      .map(speechMatchKey)
+      .filter(Boolean)
+      .slice(-4)
     const requiredMatches = Math.min(2, opening.length)
+    const requiredClosingMatches = Math.min(2, previousClosing.length)
     let selected = -1
-    let selectedMatches = -1
-    let selectedDistance = Number.POSITIVE_INFINITY
+    let selectedScore = Number.NEGATIVE_INFINITY
 
-    if (requiredMatches > 0) {
+    if (requiredMatches > 0 || requiredClosingMatches > 0) {
       for (let candidate = minimum; candidate <= maximum; candidate += 1) {
-        let matches = 0
+        let openingMatches = 0
         while (
-          matches < opening.length &&
-          candidate + matches < words.length &&
-          speechMatchKey(words[candidate + matches]!.text) === opening[matches]
+          openingMatches < opening.length &&
+          candidate + openingMatches < words.length &&
+          speechMatchKey(words[candidate + openingMatches]!.text) ===
+            opening[openingMatches]
         ) {
-          matches += 1
+          openingMatches += 1
         }
-        if (matches < requiredMatches) continue
-        const distance = Math.abs(candidate - fallback)
-        if (
-          matches > selectedMatches ||
-          (matches === selectedMatches && distance < selectedDistance)
+        let closingMatches = 0
+        while (
+          closingMatches < previousClosing.length &&
+          candidate - closingMatches - 1 >= 0 &&
+          speechMatchKey(words[candidate - closingMatches - 1]!.text) ===
+            previousClosing[previousClosing.length - closingMatches - 1]
         ) {
+          closingMatches += 1
+        }
+        const openingValid =
+          requiredMatches > 0 && openingMatches >= requiredMatches
+        const closingValid =
+          requiredClosingMatches > 0 &&
+          closingMatches >= requiredClosingMatches
+        if (!openingValid && !closingValid) continue
+        const distance = Math.abs(candidate - fallback)
+        const score = openingMatches * 100 + closingMatches * 90 - distance
+        if (score > selectedScore) {
           selected = candidate
-          selectedMatches = matches
-          selectedDistance = distance
+          selectedScore = score
         }
       }
     }
@@ -1252,6 +1271,7 @@ export function applySubtitleTimingForRender(
     transcript?: TranscriptSegment[]
     maxCaptionCharacters?: number
     preferredCaptionCharacters?: number
+    sourcePlaybackRate?: number
   } = {}
 ) {
   if (options.lockTimings && cues.length) {
@@ -1269,11 +1289,13 @@ export function applySubtitleTimingForRender(
     {
       maxCaptionCharacters: options.maxCaptionCharacters,
       preferredCaptionCharacters: options.preferredCaptionCharacters,
+      sourcePlaybackRate: options.sourcePlaybackRate,
     }
   )
   const timed = retimeSubtitleCuesToScenes(fresh, plannedScenes, timedScenes, {
     maxCaptionCharacters: options.maxCaptionCharacters,
     preferredCaptionCharacters: options.preferredCaptionCharacters,
+    sourcePlaybackRate: options.sourcePlaybackRate,
   })
   return timed
 }
@@ -1504,6 +1526,7 @@ export function retimeSubtitleCuesToScenes(
   options: {
     maxCaptionCharacters?: number
     preferredCaptionCharacters?: number
+    sourcePlaybackRate?: number
   } = {}
 ) {
   if (!timedScenes.length) return []
@@ -1518,6 +1541,7 @@ export function retimeSubtitleCuesToScenes(
     const speechCues = subtitleCuesFromSpeechAlignment(scene, {
       maxCharacters: options.maxCaptionCharacters,
       preferredCharacters: options.preferredCaptionCharacters,
+      sourcePlaybackRate: options.sourcePlaybackRate,
     })
     if (speechCues.length) return speechCues
 
@@ -1526,7 +1550,7 @@ export function retimeSubtitleCuesToScenes(
       : captionLinesForScene(scene).map((text, textIndex) => ({
           id: isEndCtaScene(scene)
             ? `end-cta-${textIndex + 1}`
-            : `report-caption-${sceneIndex + 1}-${textIndex + 1}`,
+            : `report-caption-${scene.id}-${textIndex + 1}`,
           sceneId: scene.id,
           start: scene.start,
           end: scene.end,
@@ -1559,9 +1583,8 @@ export function retimeSubtitleCuesToScenes(
 }
 
 /**
- * 보도형의 잠긴 문구·줄바꿈·자막 개수는 유지하되, 시간은 실제 TTS 단어
- * 타임스탬프에 다시 붙인다. 대본 길이로 미리 추정한 시간을 그대로 쓰면
- * Typecast의 실제 호흡과 문장별 속도 차이가 누적되어 뒤로 갈수록 어긋난다.
+ * 원본 음성은 저장한 소스 시각을 출력 시각으로 변환하고, TTS만 실제 단어
+ * 시각에 다시 붙인다. 표시 문구·줄바꿈·합친 칸은 두 경우 모두 유지한다.
  */
 export function retimeLockedSubtitleCuesToSpeech(
   cues: SubtitleCue[],
@@ -1571,7 +1594,8 @@ export function retimeLockedSubtitleCuesToSpeech(
       end: number
       alignment?: SpeechAlignmentUnit[]
     }
-  >
+  >,
+  options: { sourcePlaybackRate?: number } = {}
 ) {
   if (!cues.length || !timedScenes.length) return cues
   const grouped = groupCuesByScene(cues, timedScenes)
@@ -1579,6 +1603,42 @@ export function retimeLockedSubtitleCuesToSpeech(
   return timedScenes.flatMap((scene, sceneIndex) => {
     const sceneCues = grouped[sceneIndex] ?? []
     if (!sceneCues.length) return []
+    // 원본 음성의 기준은 확정된 소스 시각이다. 수정·합친 표시 문구로
+    // 단어를 다시 찾으면 반복 표현이나 오타 수정만으로 다음 칸까지 밀린다.
+    if (reportSceneAudioMode(scene) === "original") {
+      return sceneCues.map((cue) => {
+        if (
+          !Number.isFinite(cue.sourceStart) ||
+          !Number.isFinite(cue.sourceEnd)
+        ) {
+          // 원본 시각이 없는 레거시 자막도 이미 저장된 시간을 유지한다.
+          return cue
+        }
+        const start = Math.max(
+          scene.start,
+          Math.min(
+            scene.end - 0.04,
+            scene.start +
+              scaleQuoteTimelineSeconds(
+                cue.sourceStart! - scene.sourceStart,
+                options.sourcePlaybackRate
+              )
+          )
+        )
+        const end = Math.min(
+          scene.end,
+          Math.max(
+            start + 0.04,
+            scene.start +
+              scaleQuoteTimelineSeconds(
+                cue.sourceEnd! - scene.sourceStart,
+                options.sourcePlaybackRate
+              )
+          )
+        )
+        return { ...cue, start: round(start), end: round(end) }
+      })
+    }
     const words = (scene.alignment ?? [])
       .filter(
         (word) =>
@@ -1711,7 +1771,11 @@ export function subtitleCuesFromSpeechAlignment(
     end: number
     alignment?: SpeechAlignmentUnit[]
   },
-  options: { maxCharacters?: number; preferredCharacters?: number } = {}
+  options: {
+    maxCharacters?: number
+    preferredCharacters?: number
+    sourcePlaybackRate?: number
+  } = {}
 ) {
   const segments = combineCalendarDateTokens(
     timedSubtitleTokens(scene.alignment ?? []).filter(
@@ -1755,7 +1819,7 @@ export function subtitleCuesFromSpeechAlignment(
         scene.start + Math.min(sceneDuration, chunk.end)
       )
     ),
-    ...subtitleCueSourceRange(scene, chunk),
+    ...subtitleCueSourceRange(scene, chunk, options.sourcePlaybackRate),
     text: chunk.text,
     emphasis: [],
     emphasisColor: "yellow" as const,
@@ -1764,7 +1828,8 @@ export function subtitleCuesFromSpeechAlignment(
 
 function subtitleCueSourceRange(
   scene: NewsReportScene,
-  chunk: { start: number; end: number }
+  chunk: { start: number; end: number },
+  sourcePlaybackRate?: number
 ): Pick<SubtitleCue, "sourceStart" | "sourceEnd"> | Record<string, never> {
   if (
     reportSceneAudioMode(scene) !== "original" ||
@@ -1778,14 +1843,16 @@ function subtitleCueSourceRange(
     scene.sourceStart,
     Math.min(
       scene.sourceEnd,
-      scene.sourceStart + unscaleQuoteTimelineSeconds(chunk.start)
+      scene.sourceStart +
+        unscaleQuoteTimelineSeconds(chunk.start, sourcePlaybackRate)
     )
   )
   const sourceEnd = Math.max(
     sourceStart,
     Math.min(
       scene.sourceEnd,
-      scene.sourceStart + unscaleQuoteTimelineSeconds(chunk.end)
+      scene.sourceStart +
+        unscaleQuoteTimelineSeconds(chunk.end, sourcePlaybackRate)
     )
   )
   return { sourceStart: round(sourceStart), sourceEnd: round(sourceEnd) }
@@ -1882,7 +1949,17 @@ function partitionSpeechTokens(
         looksLikeSpokenPredicateEnd(remainingText)
           ? Math.ceil(preferredChars * 0.35)
           : 0
-      if (end > start && length > maxChars + trailingPredicateSlack) break
+      const previous = end > start ? tokens[end - 1] : undefined
+      const constituentSlack =
+        previous && splitsOpenConstituent(previous.text, token.text)
+          ? Math.min(6, Math.ceil(captionVisualUnits(cleanPhrase(token.text))))
+          : 0
+      if (
+        end > start &&
+        length > maxChars + trailingPredicateSlack + constituentSlack
+      ) {
+        break
+      }
 
       const next = tokens[end + 1]
       const following = tokens[end + 2]
@@ -1932,9 +2009,12 @@ function partitionSpeechTokens(
           following?.text ?? ""
         )
       ) {
-        // 관형+명사는 한 줄에 안 들어가도 관형어 뒤에서 끊지 않고
-        // 앞에서 끊어 `아까운 수험생들에게`를 유지한다.
-        score -= splitsAdnominalModifier(token.text, next.text) ? 360 : 180
+        // 관형·수식어 한가운데는 폭이 부족해도 끊지 않고, 그 앞 의미 경계로 물린다.
+        score -=
+          splitsOpenConstituent(token.text, next.text) ||
+          splitsAdnominalModifier(token.text, next.text)
+            ? 520
+            : 180
       }
 
       if (!selected || score > selected.score) {
@@ -1970,6 +2050,7 @@ function splitsFixedExpression(left: string, right: string) {
   const current = cleanPhrase(left)
   const next = cleanPhrase(right)
   return (
+    splitsOpenConstituent(current, next) ||
     startsWithBoundParticle(next) ||
     splitsDecimalFragment(current, next) ||
     splitsNumberAndUnit(current, next) ||
@@ -2111,6 +2192,7 @@ function spokenCaptionBoundaryScore(input: {
   }
   if (endsWithAdverbBeforeArgument(input.text, input.nextText)) score -= 100
   if (splitsNumberAndUnit(input.text, input.nextText)) score -= 140
+  if (splitsOpenConstituent(input.text, input.nextText)) score -= 520
   // 문장 끝에 0.2~0.4초짜리 한 어절 자막이 혼자 남지 않게 한다.
   // 앞 자막을 조금 일찍 끝내면 마지막 문구를 자연스럽게 묶을 수 있다.
   if (input.remainingLength > 0 && input.remainingLength < minimum * 0.9) {
@@ -2250,7 +2332,7 @@ function endsWithDanglingModifier(value: string) {
   const text = cleanPhrase(value)
   return (
     /(?:의|에|에서|에게|께|로|으로|와|과|위한|대한|따른)$/u.test(text) ||
-    /(?:^|\s)(?:그|이|저|어떤|무슨|이런|그런|저런|한|두|세|네|모든|각)$/u.test(
+    /(?:^|\s)(?:그|이|저|어떤|무슨|이런|그런|저런|이러한|그러한|저러한|여러|모든|각|매|몇|두|세|네|하나|둘|셋|넷)$/u.test(
       text
     )
   )
@@ -2286,9 +2368,22 @@ function groupCuesByScene(cues: SubtitleCue[], scenes: NewsReportScene[]) {
     for (const cue of cues) {
       grouped[sceneIndexes.get(cue.sceneId!)!].push(cue)
     }
-    return grouped
+    const allTts = scenes.every(
+      (scene) => reportSceneAudioMode(scene) !== "original"
+    )
+    // 장면을 합치거나 다시 쓴 뒤에도 예전 sceneId 자체는 남아 있을 수 있다.
+    // TTS 장면에서는 ID 존재 여부뿐 아니라 해당 장면의 대본 내용까지 같아야
+    // 신뢰한다. 다르면 자막 6 이후가 다음 장면 음성에 붙는 식으로 밀린다.
+    const matchesCurrentNarration = scenes.every((scene, index) => {
+      const sceneText = captionMatchKey(scene.narration)
+      const cueText = captionMatchKey(
+        grouped[index]!.map((cue) => cue.text).join(" ")
+      )
+      return sceneText === cueText
+    })
+    if (!allTts || matchesCurrentNarration) return grouped
   }
-  return groupSequentialItemsByScene(scenes, cues, (cue) => cue.text)
+  return groupSequentialItemsByScene(scenes, cues, (cue) => cue.text, 1)
 }
 
 function groupSequentialTextsByScene(
@@ -2301,7 +2396,8 @@ function groupSequentialTextsByScene(
 function groupSequentialItemsByScene<T>(
   scenes: NewsReportScene[],
   items: T[],
-  textOf: (item: T) => string
+  textOf: (item: T) => string,
+  targetCoverage = 0.9
 ) {
   const grouped = scenes.map(() => [] as T[])
   let itemIndex = 0
@@ -2316,7 +2412,7 @@ function groupSequentialItemsByScene<T>(
       grouped[sceneIndex].push(item)
       assignedLength += comparableLength(textOf(item))
       itemIndex += 1
-      if (assignedLength >= Math.max(1, targetLength * 0.9)) break
+      if (assignedLength >= Math.max(1, targetLength * targetCoverage)) break
     }
   }
   if (itemIndex < items.length && grouped.length) {

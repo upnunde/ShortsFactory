@@ -1,4 +1,9 @@
-import { isEndCtaScene, reportScriptFromScenes } from "./report.ts"
+import {
+  appendEndCtaScenes,
+  buildReportScenes,
+  isEndCtaScene,
+  reportScriptFromScenes,
+} from "./report.ts"
 import { isBuildupHookScene } from "./caption-hook.ts"
 import type {
   NewsClipProject,
@@ -7,6 +12,7 @@ import type {
   NewsReportScene,
   NewsReportScenePart,
   SubtitleCue,
+  TranscriptSegment,
 } from "./types.ts"
 
 export type NewsClipPartId = "intro" | "hook" | "lead" | "body" | "outro"
@@ -220,14 +226,8 @@ export function partitionSubtitlesByPart(
 
   for (const cue of cues) {
     const sceneId = cue.sceneId || ""
-    if (
-      isEndCtaScene({ id: sceneId }) ||
-      cue.id.startsWith("end-cta") ||
-      subtitleCueLooksLikeEndCta(cue)
-    ) {
-      outro.push(cue)
-      continue
-    }
+    // 사용자가 본문·서두에 넣은 문장은 질문처럼 보여도 그 구간에 둔다.
+    // 장면이 없는 예전 자막만 댓글 유도 문구로 마무리에 되돌린다.
     if (hookIds.has(sceneId)) {
       hook.push(cue)
       continue
@@ -236,7 +236,19 @@ export function partitionSubtitlesByPart(
       lead.push(cue)
       continue
     }
-    if (bodyIds.has(sceneId) || !sceneId) {
+    if (bodyIds.has(sceneId)) {
+      body.push(cue)
+      continue
+    }
+    if (
+      isEndCtaScene({ id: sceneId }) ||
+      cue.id.startsWith("end-cta") ||
+      subtitleCueLooksLikeEndCta(cue)
+    ) {
+      outro.push(cue)
+      continue
+    }
+    if (!sceneId) {
       body.push(cue)
       continue
     }
@@ -248,7 +260,47 @@ export function partitionSubtitlesByPart(
   return { hook, lead, body, outro }
 }
 
-/** 레거시 저장본에서 CTA 첫 질문이 마지막 본문 sceneId로 남은 경우를 복구한다. */
+/**
+ * 서두·본문·마무리 문구를 각 구간의 장면으로만 다시 만든다.
+ * 본문에 넣은 문장을 첫 문장은 서두, 질문은 마무리로 다시 나누지 않는다.
+ */
+export function assembleReportPartScenes(input: {
+  lead: string
+  body: string
+  outro: string
+  scenes: NewsReportScene[]
+  transcript: TranscriptSegment[]
+  sourceStart: number
+  sourceEnd: number
+  sourceId: string
+}) {
+  const current = splitScenesByClipPart(input.scenes, "report")
+  const leadScenes = buildReportScenes(
+    input.lead.trim(),
+    input.transcript,
+    input.sourceStart,
+    input.sourceEnd,
+    current.lead,
+    input.sourceId,
+    { forcedPart: "lead" }
+  )
+  const bodyScenes = buildReportScenes(
+    input.body.trim(),
+    input.transcript,
+    input.sourceStart,
+    input.sourceEnd,
+    current.body,
+    input.sourceId,
+    { forcedPart: "body" }
+  )
+  return appendEndCtaScenes(
+    [...current.hook, ...leadScenes, ...bodyScenes, ...current.outro],
+    input.outro.trim(),
+    input.sourceId
+  )
+}
+
+/** 장면이 지정되지 않은 예전 자막에서만 댓글 유도 문구를 마무리로 본다. */
 function subtitleCueLooksLikeEndCta(cue: SubtitleCue) {
   const text = cue.text.replace(/\s+/g, " ").trim()
   if (!text) return false

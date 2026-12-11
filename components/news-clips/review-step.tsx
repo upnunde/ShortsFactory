@@ -98,6 +98,7 @@ import {
   subtitleCueSourceRange,
 } from "@/lib/news-clips/subtitle-source-range"
 import {
+  assembleReportPartScenes,
   newsOptionalPartEnabled,
   partitionSubtitlesByPart,
   removeTrailingCtaFromLead,
@@ -114,6 +115,7 @@ import {
   estimateReportScenesDuration,
   isEndCtaScene,
   reportSceneAudioMode,
+  reportSceneVisualMode,
   reportScriptFromScenes,
   reportVisualContinuationAnchor,
   shortBreathReviewTranscript,
@@ -294,8 +296,25 @@ function partScriptTexts(project: NewsClipProject) {
   return {
     lead: sceneLead,
     body: sceneBody,
-    outro: scriptParts.cta || sceneOutro,
+    // 전체 대본의 마지막 질문·댓글 문장을 다시 고르면 본문에 넣은 문장이
+    // 마무리 칸으로 넘어간다. 저장된 마무리 장면만 보여 준다.
+    outro: sceneOutro,
   }
+}
+
+function reportSourceBounds(project: NewsClipProject) {
+  const candidate = project.candidates.find(
+    (item) => item.id === project.selectedCandidateId
+  )
+  if (
+    candidate &&
+    Number.isFinite(candidate.sourceEnd) &&
+    candidate.sourceEnd > candidate.sourceStart
+  ) {
+    return { start: candidate.sourceStart, end: candidate.sourceEnd }
+  }
+  const duration = project.source?.durationSeconds ?? 0
+  return { start: 0, end: duration > 0.5 ? duration : 12 }
 }
 
 function composePartScripts(
@@ -312,6 +331,14 @@ function composePartScripts(
   if (!cta) return main
   if (!main) return cta
   return `${main}\n${cta}`
+}
+
+function sameScriptText(left: string, right: string) {
+  // 저장 과정에서 대본이 장면별로 다시 조립되면 문단 빈 줄은 한 줄로
+  // 정규화된다. TTS 내용이 같은데 줄바꿈 차이만으로 계속 `저장 전`으로
+  // 남지 않도록 실제 발화 문자열을 기준으로 비교한다.
+  const normalize = (value: string) => value.replace(/\s+/g, " ").trim()
+  return normalize(left) === normalize(right)
 }
 
 function syncNarrationFromSubtitleEdit(
@@ -719,18 +746,18 @@ export function NewsClipReviewStep({
   )
   const reportScriptDirty =
     mode === "script"
-      ? composedPartScript !== project.reportScript
+      ? !sameScriptText(composedPartScript, project.reportScript)
       : mode === "preview"
         ? compositionPane === "lead"
-          ? leadScriptDraft !== projectPartScripts.lead
+          ? !sameScriptText(leadScriptDraft, projectPartScripts.lead)
           : compositionPane === "outro"
-            ? outroScriptDraft !== projectPartScripts.outro
+            ? !sameScriptText(outroScriptDraft, projectPartScripts.outro)
             : compositionPane === "body"
               ? isBuildup2Preview
                 ? false
-                : bodyScriptDraft !== projectPartScripts.body
-              : composedPartScript !== project.reportScript
-        : reportScriptDraft !== project.reportScript
+                : !sameScriptText(bodyScriptDraft, projectPartScripts.body)
+              : !sameScriptText(composedPartScript, project.reportScript)
+        : !sameScriptText(reportScriptDraft, project.reportScript)
   const paneScriptValue =
     mode === "preview" && compositionPane === "lead"
       ? leadScriptDraft
@@ -1435,6 +1462,55 @@ export function NewsClipReviewStep({
 
   function finishReportScript(reportScript: string) {
     const isBuildup2 = project.productionMode === "buildup2"
+    if (!isBuildup2) {
+      const bounds = reportSourceBounds(project)
+      const completeReportScript = composePartScripts(
+        project.productionMode,
+        leadScriptDraft,
+        bodyScriptDraft,
+        outroScriptDraft
+      )
+      const reportScenes = assembleReportPartScenes({
+        lead: leadScriptDraft,
+        body: bodyScriptDraft,
+        outro: outroScriptDraft,
+        scenes: project.reportScenes,
+        transcript: project.transcript,
+        sourceStart: bounds.start,
+        sourceEnd: bounds.end,
+        sourceId: project.source?.id ?? "",
+      })
+      const prepared = prepareRenderProject(
+        {
+          ...project,
+          reportScript: completeReportScript,
+          reportScenes,
+          subtitles: [],
+        },
+        settings,
+        { rebuildSubtitles: true }
+      )
+      if (prepared.reason) {
+        onProject({
+          reportScript: completeReportScript,
+          reportScenes,
+          subtitleTimingsLocked: false,
+          renderSignature: "",
+        })
+        onNote("대본을 입력한 구간에 저장했습니다.")
+        return
+      }
+      onProject({
+        reportScript: prepared.project.reportScript,
+        reportScenes: prepared.project.reportScenes,
+        subtitles: prepared.project.subtitles,
+        subtitleTimingsLocked: false,
+        outputDurationSeconds: prepared.project.outputDurationSeconds,
+        titleCardDurationSeconds: 0,
+        renderSignature: "",
+      })
+      return
+    }
     const completeReportScript = ensureReportEndCta(
       reportScript,
       project.title,
@@ -1531,18 +1607,15 @@ export function NewsClipReviewStep({
     const outroText =
       target === "outro" ? outroScriptDraft.trim() : savedParts.outro
     scriptReviewDirtyRef.current =
-      (target !== "lead" && leadScriptDraft !== savedParts.lead) ||
-      (target !== "body" && bodyScriptDraft !== savedParts.body) ||
-      (target !== "outro" && outroScriptDraft !== savedParts.outro)
+      (target !== "lead" &&
+        !sameScriptText(leadScriptDraft, savedParts.lead)) ||
+      (target !== "body" &&
+        !sameScriptText(bodyScriptDraft, savedParts.body)) ||
+      (target !== "outro" &&
+        !sameScriptText(outroScriptDraft, savedParts.outro))
 
     if (project.productionMode !== "buildup2") {
-      const candidate = project.candidates.find(
-        (item) => item.id === project.selectedCandidateId
-      )
-      if (!candidate) {
-        onNote("선택된 후보 구간이 없습니다.")
-        return
-      }
+      const bounds = reportSourceBounds(project)
       const completeReportScript = composePartScripts(
         project.productionMode,
         leadText,
@@ -1553,38 +1626,18 @@ export function NewsClipReviewStep({
         project.reportScenes,
         project.productionMode
       )
-      // 서두와 본문을 한 문자열로 다시 나누면 문장 수가 바뀔 때 기존 scene
-      // 인덱스를 따라 part 경계가 밀린다. 저장한 구간만 다시 만들고 나머지
-      // 구간의 문구와 화면 설정은 그대로 둔다.
-      const leadScenes =
-        target === "lead"
-          ? buildReportScenes(
-              leadText,
-              project.transcript,
-              candidate.sourceStart,
-              candidate.sourceEnd,
-              currentParts.lead,
-              project.source?.id ?? "",
-              { forcedPart: "lead" }
-            )
-          : currentParts.lead
-      const bodyScenes =
-        target === "body"
-          ? buildReportScenes(
-              bodyText,
-              project.transcript,
-              candidate.sourceStart,
-              candidate.sourceEnd,
-              currentParts.body,
-              project.source?.id ?? "",
-              { forcedPart: "body" }
-            )
-          : currentParts.body
-      const reportScenes = appendEndCtaScenes(
-        [...leadScenes, ...bodyScenes, ...currentParts.outro],
-        outroText,
-        project.source?.id ?? ""
-      )
+      // 저장한 구간의 문장만 그 파트 장면으로 만든다. 본문 첫 문장이나
+      // 질문 문장을 서두·마무리로 다시 배분하지 않는다.
+      const reportScenes = assembleReportPartScenes({
+        lead: leadText,
+        body: bodyText,
+        outro: outroText,
+        scenes: project.reportScenes,
+        transcript: project.transcript,
+        sourceStart: bounds.start,
+        sourceEnd: bounds.end,
+        sourceId: project.source?.id ?? "",
+      })
       const prepared = prepareRenderProject(
         {
           ...project,
@@ -1614,7 +1667,21 @@ export function NewsClipReviewStep({
         return
       }
       if (prepared.reason) {
-        onNote("수정한 구간을 저장하지 못했습니다.")
+        onProject({
+          reportScript: completeReportScript,
+          reportScenes,
+          subtitles: project.subtitles,
+          subtitleTimingsLocked: false,
+          titleCardDurationSeconds: 0,
+          renderSignature: "",
+        })
+        onNote(
+          target === "lead"
+            ? "서두를 저장했습니다."
+            : target === "body"
+              ? "본문을 저장했습니다."
+              : "마무리를 저장했습니다."
+        )
         return
       }
       const currentSubtitleParts = partitionSubtitlesByPart(
@@ -3036,8 +3103,49 @@ export function NewsClipReviewStep({
         },
       }
     }
-    if (reportScriptDirty) {
-      const isBuildup2 = draft.productionMode === "buildup2"
+    if (reportScriptDirty && draft.productionMode !== "buildup2") {
+      const bounds = reportSourceBounds(draft)
+      const completeReportScript = composePartScripts(
+        "report",
+        leadScriptDraft,
+        bodyScriptDraft,
+        outroScriptDraft
+      )
+      const reportScenes = assembleReportPartScenes({
+        lead: leadScriptDraft,
+        body: bodyScriptDraft,
+        outro: outroScriptDraft,
+        scenes: draft.reportScenes,
+        transcript: draft.transcript,
+        sourceStart: bounds.start,
+        sourceEnd: bounds.end,
+        sourceId: draft.source?.id ?? "",
+      })
+      const prepared = prepareRenderProject(
+        {
+          ...draft,
+          reportScript: completeReportScript,
+          reportScenes,
+          subtitles: [],
+        },
+        settings,
+        { rebuildSubtitles: true }
+      )
+      if (prepared.reason) {
+        onNote(
+          prepared.reason === "report-scenes-required"
+            ? "화면 구성 장면이 없습니다. 대본을 저장해 장면을 만들어 주세요."
+            : "미리보기 전에 장면·대본을 확인해주세요."
+        )
+        return null
+      }
+      draft = {
+        ...prepared.project,
+        titleCardDurationSeconds: 0,
+        subtitleTimingsLocked: false,
+      }
+    } else if (reportScriptDirty) {
+      const isBuildup2 = true
       const scriptForSave =
         mode === "preview" || mode === "script"
           ? composedPartScript
@@ -4136,7 +4244,10 @@ export function NewsClipReviewStep({
                                 서두
                               </label>
                               <span className="ml-auto flex items-center justify-end gap-2">
-                                {leadScriptDraft !== projectPartScripts.lead ? (
+                                {!sameScriptText(
+                                  leadScriptDraft,
+                                  projectPartScripts.lead
+                                ) ? (
                                   <span className="text-xs text-warning">
                                     저장 전
                                   </span>
@@ -4144,9 +4255,10 @@ export function NewsClipReviewStep({
                                 <Button
                                   size="sm"
                                   isDisabled={
-                                    busy !== "" ||
-                                    !leadScriptDraft.trim() ||
-                                    leadScriptDraft === projectPartScripts.lead
+                                    sameScriptText(
+                                      leadScriptDraft,
+                                      projectPartScripts.lead
+                                    )
                                   }
                                   onPress={() => savePartScript("lead")}
                                 >
@@ -4159,16 +4271,24 @@ export function NewsClipReviewStep({
                               aria-label="서두 대본"
                               rows={1}
                               value={leadScriptDraft}
+                              onFocus={() => {
+                                editingReportScriptRef.current = true
+                              }}
+                              onBlur={() => {
+                                editingReportScriptRef.current = false
+                              }}
                               onChange={(event) => {
                                 resizeTextareaToContent(event.currentTarget)
                                 const next = event.currentTarget.value
-                                scriptReviewDirtyRef.current =
+                                scriptReviewDirtyRef.current = !sameScriptText(
                                   composePartScripts(
                                     project.productionMode,
                                     next,
                                     bodyScriptDraft,
                                     outroScriptDraft
-                                  ) !== project.reportScript
+                                  ),
+                                  project.reportScript
+                                )
                                 setLeadScriptDraft(next)
                               }}
                               className={`${field} [field-sizing:content] min-h-24 resize-none overflow-hidden`}
@@ -4336,8 +4456,10 @@ export function NewsClipReviewStep({
                                   본문
                                 </label>
                                 <span className="ml-auto flex items-center justify-end gap-2">
-                                  {bodyScriptDraft !==
-                                  projectPartScripts.body ? (
+                                  {!sameScriptText(
+                                    bodyScriptDraft,
+                                    projectPartScripts.body
+                                  ) ? (
                                     <span className="text-xs text-warning">
                                       저장 전
                                     </span>
@@ -4345,10 +4467,10 @@ export function NewsClipReviewStep({
                                   <Button
                                     size="sm"
                                     isDisabled={
-                                      busy !== "" ||
-                                      !bodyScriptDraft.trim() ||
-                                      bodyScriptDraft ===
+                                      sameScriptText(
+                                        bodyScriptDraft,
                                         projectPartScripts.body
+                                      )
                                     }
                                     onPress={() => savePartScript("body")}
                                   >
@@ -4380,16 +4502,25 @@ export function NewsClipReviewStep({
                                 aria-label="본문 TTS 대본"
                                 rows={1}
                                 value={bodyScriptDraft}
+                                onFocus={() => {
+                                  editingReportScriptRef.current = true
+                                }}
+                                onBlur={() => {
+                                  editingReportScriptRef.current = false
+                                }}
                                 onChange={(event) => {
                                   resizeTextareaToContent(event.currentTarget)
                                   const next = event.currentTarget.value
                                   scriptReviewDirtyRef.current =
-                                    composePartScripts(
-                                      project.productionMode,
-                                      leadScriptDraft,
-                                      next,
-                                      outroScriptDraft
-                                    ) !== project.reportScript
+                                    !sameScriptText(
+                                      composePartScripts(
+                                        project.productionMode,
+                                        leadScriptDraft,
+                                        next,
+                                        outroScriptDraft
+                                      ),
+                                      project.reportScript
+                                    )
                                   setBodyScriptDraft(next)
                                 }}
                                 className={`${field} [field-sizing:content] min-h-48 resize-none overflow-hidden`}
@@ -4410,8 +4541,10 @@ export function NewsClipReviewStep({
                                 마무리
                               </label>
                               <span className="ml-auto flex items-center justify-end gap-2">
-                                {outroScriptDraft !==
-                                projectPartScripts.outro ? (
+                                {!sameScriptText(
+                                  outroScriptDraft,
+                                  projectPartScripts.outro
+                                ) ? (
                                   <span className="text-xs text-warning">
                                     저장 전
                                   </span>
@@ -4419,10 +4552,10 @@ export function NewsClipReviewStep({
                                 <Button
                                   size="sm"
                                   isDisabled={
-                                    busy !== "" ||
-                                    !outroScriptDraft.trim() ||
-                                    outroScriptDraft ===
+                                    sameScriptText(
+                                      outroScriptDraft,
                                       projectPartScripts.outro
+                                    )
                                   }
                                   onPress={() => savePartScript("outro")}
                                 >
@@ -4435,16 +4568,24 @@ export function NewsClipReviewStep({
                               aria-label="마무리 멘트"
                               rows={1}
                               value={outroScriptDraft}
+                              onFocus={() => {
+                                editingReportScriptRef.current = true
+                              }}
+                              onBlur={() => {
+                                editingReportScriptRef.current = false
+                              }}
                               onChange={(event) => {
                                 resizeTextareaToContent(event.currentTarget)
                                 const next = event.currentTarget.value
-                                scriptReviewDirtyRef.current =
+                                scriptReviewDirtyRef.current = !sameScriptText(
                                   composePartScripts(
                                     project.productionMode,
                                     leadScriptDraft,
                                     bodyScriptDraft,
                                     next
-                                  ) !== project.reportScript
+                                  ),
+                                  project.reportScript
+                                )
                                 setOutroScriptDraft(next)
                               }}
                               className={`${field} [field-sizing:content] min-h-20 resize-none overflow-hidden`}
@@ -4488,7 +4629,7 @@ export function NewsClipReviewStep({
                             <span className="ml-auto flex items-center justify-end gap-2">
                               <Button
                                 size="sm"
-                                isDisabled={busy !== "" || !reportScriptDirty}
+                                isDisabled={!reportScriptDirty}
                                 onPress={finishPreviewPartScript}
                               >
                                 저장
@@ -5085,6 +5226,16 @@ export function NewsClipReviewStep({
                                   visualScene.id,
                                   visualScene.sourceId
                                 )
+                                const effectiveSceneSourceId =
+                                  visualScene.sourceId ||
+                                  project.source?.id ||
+                                  ""
+                                const scenePlaybackMode =
+                                  reportSceneVisualMode(visualScene) === "still"
+                                    ? "still"
+                                    : "play"
+                                const sceneSourceIsVideo =
+                                  sceneSource?.mediaType !== "image"
                                 const layoutDirty = sceneLayoutDirty(
                                   layout,
                                   visualScene,
@@ -5154,7 +5305,9 @@ export function NewsClipReviewStep({
                                   sourceTitleFor(visualScene.sourceId)
                                 const visualLabel =
                                   project.productionMode === "report"
-                                    ? "자료화면 · TTS"
+                                    ? scenePlaybackMode === "still"
+                                      ? "정지 화면 · TTS"
+                                      : "자료화면 · TTS"
                                     : scene.visual === "quote"
                                       ? "직접발언"
                                       : "자료화면 · TTS"
@@ -5380,7 +5533,7 @@ export function NewsClipReviewStep({
                                           </Button>
                                         </div>
                                         {project.productionMode === "report" ? (
-                                          <div className="grid items-end gap-3 sm:grid-cols-[minmax(0,1fr)_auto]">
+                                          <div className="grid items-end gap-3 sm:grid-cols-2">
                                             <label className="flex flex-col gap-2 text-sm">
                                               <span>장면 자료</span>
                                               <select
@@ -5442,10 +5595,44 @@ export function NewsClipReviewStep({
                                                   ))}
                                               </select>
                                             </label>
+                                            {sceneSourceIsVideo ? (
+                                              <label className="flex flex-col gap-2 text-sm">
+                                                <span>재생 방식</span>
+                                                <select
+                                                  aria-label={`구간 ${index + 1} 재생 방식`}
+                                                  value={scenePlaybackMode}
+                                                  onChange={(event) => {
+                                                    const playVideo =
+                                                      event.currentTarget
+                                                        .value === "play"
+                                                    updateReportScene(
+                                                      visualScene.id,
+                                                      {
+                                                        visual: "source",
+                                                        visualMode: playVideo
+                                                          ? effectiveSceneSourceId ===
+                                                            project.source?.id
+                                                            ? "source"
+                                                            : "supporting"
+                                                          : "still",
+                                                      }
+                                                    )
+                                                  }}
+                                                  className={field}
+                                                >
+                                                  <option value="play">
+                                                    영상 재생
+                                                  </option>
+                                                  <option value="still">
+                                                    정지 화면
+                                                  </option>
+                                                </select>
+                                              </label>
+                                            ) : null}
                                             {sceneSource?.pageUrl ||
                                             sceneSource?.originalUrl ? (
                                               <a
-                                                className="pb-2 text-sm underline"
+                                                className="text-sm underline sm:col-span-2"
                                                 href={
                                                   sceneSource.pageUrl ||
                                                   sceneSource.originalUrl

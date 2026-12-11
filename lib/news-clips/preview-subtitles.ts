@@ -75,12 +75,26 @@ export function preservePreviewSubtitleEdits(
         )
         .map((cue) => [cue.id, cue] as const)
     )
+    const currentById = new Map(current.map((cue) => [cue.id, cue]))
     const withEdits = mergeEditedSubtitleText(rendered, current, {
       trustExactId: true,
-      preserveTimes: true,
     })
-    if (!lockedQuotes.size) return withEdits
-    return withEdits.map((cue) => lockedQuotes.get(cue.id) ?? cue)
+    return withEdits.map((cue) => {
+      const saved = currentById.get(cue.id)
+      const lockedQuote = lockedQuotes.get(cue.id)
+      const hasSourceTime =
+        saved &&
+        Number.isFinite(saved.sourceStart) &&
+        Number.isFinite(saved.sourceEnd)
+      // 원본 시각이 있으면 서버가 컷·배속·앞 파트 길이를 반영한 시간을 받는다.
+      // 예전 출력 시각을 다시 덮으면 인코딩된 영상과 편집 화면이 달라진다.
+      const display = lockedQuote
+        ? { ...lockedQuote, start: cue.start, end: cue.end }
+        : cue
+      return saved && !hasSourceTime && (lockedQuote || saved.edited)
+        ? { ...display, start: saved.start, end: saved.end }
+        : display
+    })
   }
   return mergeEditedSubtitleText(rendered, current, { trustExactId: true })
 }

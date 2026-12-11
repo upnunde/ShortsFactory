@@ -6,6 +6,17 @@ import {
   renderContractReason,
 } from "./prepare-render-project.ts"
 import {
+  estimateReportScenesDuration,
+  NEWS_INTRO_GAP_SECONDS,
+  NEWS_OUTRO_GAP_SECONDS,
+  reportSubtitles,
+} from "./report.ts"
+import {
+  ensureUniqueSubtitleCueIds,
+  undoSubtitleCueMerge,
+  updateEditedSubtitleCue,
+} from "./text-layout.ts"
+import {
   defaultNewsClipSettings,
   freshNewsClipProject,
   type TranscriptSegment,
@@ -446,6 +457,143 @@ test("수동 삭제한 본문 구간은 미리보기 준비 중에 다시 합쳐
   )
 })
 
+test("렌더 준비는 보존 자막과 겹치지 않는 기존 quote-cut을 자동 정리한다", () => {
+  const base = sampleProject()
+  const prepared = prepareRenderProject(
+    {
+      ...base,
+      transcript: [
+        ...base.transcript,
+        {
+          id: "retained-speech",
+          text: "남아 있는 발화 여백",
+          start: 24,
+          end: 30,
+          speaker: "a",
+          words: [
+            { text: "남아 있는 발화", start: 25, end: 29 },
+            { text: "여백", start: 29, end: 30 },
+          ],
+        },
+      ],
+      selectedCandidateId: "candidate-1",
+      candidates: [
+        {
+          id: "candidate-1",
+          sourceStart: 10,
+          sourceEnd: 30,
+          estimatedFinalSeconds: 20,
+          reason: "테스트",
+          preview: "원본 발언",
+          contextRisk: "low" as const,
+          scores: {
+            audienceFit: 80,
+            timeliness: 80,
+            hook: 80,
+            specificity: 80,
+            standalone: 80,
+            contextIntegrity: 80,
+            mediaQuality: 80,
+            total: 80,
+          },
+          titleOptions: ["본문 컷"],
+        },
+      ],
+      reportScenes: [
+        base.reportScenes[0]!,
+        {
+          ...base.reportScenes[1]!,
+          id: "buildup2-quote-cut-1",
+          sourceStart: 10,
+          sourceEnd: 12,
+        },
+        {
+          ...base.reportScenes[1]!,
+          id: "buildup2-quote-cut-2",
+          sourceStart: 18,
+          sourceEnd: 22,
+        },
+        {
+          ...base.reportScenes[1]!,
+          id: "buildup2-quote-cut-3",
+          sourceStart: 24,
+          sourceEnd: 30,
+        },
+        base.reportScenes.at(-1)!,
+      ],
+      removedRanges: [
+        {
+          id: "manual-cut-1",
+          start: 12,
+          end: 18,
+          reason: "manual" as const,
+          restored: false,
+        },
+        {
+          id: "manual-cut-2",
+          start: 22,
+          end: 24,
+          reason: "manual" as const,
+          restored: false,
+        },
+      ],
+      subtitles: [
+        {
+          id: "retained-body-caption",
+          sceneId: "buildup2-quote-cut-3",
+          start: 8,
+          end: 12,
+          sourceStart: 25,
+          sourceEnd: 29,
+          text: "남아 있는 발화",
+          emphasis: [],
+          emphasisColor: "yellow" as const,
+        },
+      ],
+      subtitleTimingsLocked: true,
+    },
+    defaultNewsClipSettings,
+    { lockTimeline: true }
+  )
+
+  assert.equal(prepared.reason, "")
+  assert.deepEqual(
+    prepared.project.reportScenes
+      .filter((scene) => scene.id.startsWith("buildup2-quote"))
+      .map(({ id, sourceStart, sourceEnd }) => ({
+        id,
+        sourceStart,
+        sourceEnd,
+      })),
+    [
+      {
+        id: "buildup2-quote-cut-3",
+        sourceStart: 24,
+        sourceEnd: 30,
+      },
+    ]
+  )
+  assert.deepEqual(prepared.project.keepRanges, [
+    { sourceStart: 24, sourceEnd: 30, outputStart: 0, outputEnd: 6 },
+  ])
+  assert.equal(prepared.project.subtitleTimingsLocked, false)
+  assert.equal(
+    prepared.project.outputDurationSeconds,
+    defaultNewsClipSettings.titleCardSeconds +
+      NEWS_INTRO_GAP_SECONDS +
+      estimateReportScenesDuration(
+        prepared.project.reportScenes,
+        defaultNewsClipSettings.titleVoiceRate
+      ) +
+      NEWS_OUTRO_GAP_SECONDS
+  )
+  assert.ok(
+    prepared.project.subtitles
+      .filter((cue) => cue.sceneId?.startsWith("buildup2-quote"))
+      .every((cue) => cue.sceneId === "buildup2-quote-cut-3")
+  )
+})
+
 test("잠긴 자막은 어떤 문구로 수정해도 자동 분할·병합 없이 그대로 유지한다", () => {
   const base = sampleProject()
   const subtitles = [
@@ -842,6 +990,157 @@ test("보도형 서두와 본문 자막은 파트 전체 줄이 아닌 각 장�
     ]
   )
   assert.ok(prepared.project.subtitles.every((cue) => cue.edited !== true))
+})
+
+test("보도형 기존 자막에서 빠진 마지막 장면만 현재 대본으로 복원한다", () => {
+  const base = sampleProject()
+  const firstNarration = "심지어 이 기계들은 지방선거에까지 그대로 투입됐지."
+  const missingNarration =
+    "혈세 147억 원을 쓰고도 성능미달 기계를 편법 통과시킨 선관위가 과연 선거 신뢰를 말할 자격이 있을까?"
+  const draft = {
+    ...base,
+    productionMode: "report" as const,
+    reportScript: `${firstNarration}\n${missingNarration}`,
+    reportScenes: [
+      {
+        id: "report-body-5",
+        part: "body" as const,
+        narration: firstNarration,
+        audioMode: "tts" as const,
+        visualMode: "source" as const,
+        visual: "source" as const,
+        sourceId: base.source!.id,
+        sourceStart: 30,
+        sourceEnd: 35,
+      },
+      {
+        id: "report-body-6",
+        part: "body" as const,
+        narration: missingNarration,
+        audioMode: "tts" as const,
+        visualMode: "source" as const,
+        visual: "source" as const,
+        sourceId: base.source!.id,
+        sourceStart: 35,
+        sourceEnd: 40,
+      },
+    ],
+    subtitles: [
+      {
+        id: "saved-body-5",
+        sceneId: "report-body-5",
+        start: 0,
+        end: 4,
+        text: firstNarration,
+        emphasis: [] as string[],
+        emphasisColor: "yellow" as const,
+        edited: true,
+      },
+      {
+        id: "stale-body-6",
+        sceneId: "report-body-6",
+        start: 4,
+        end: 9,
+        text: "투입됐지.",
+        emphasis: [] as string[],
+        emphasisColor: "yellow" as const,
+      },
+    ],
+    subtitleTimingsLocked: true,
+  }
+
+  const prepared = prepareRenderProject(draft, defaultNewsClipSettings, {
+    lockTimeline: true,
+  })
+
+  assert.equal(prepared.reason, "")
+  assert.equal(prepared.project.subtitles[0]?.id, "saved-body-5")
+  assert.equal(prepared.project.subtitles[0]?.text, firstNarration)
+  assert.equal(
+    prepared.project.subtitles.some((cue) => cue.id === "stale-body-6"),
+    false
+  )
+  assert.equal(
+    prepared.project.subtitles
+      .filter((cue) => cue.sceneId === "report-body-6")
+      .map((cue) => cue.text.replace(/\n/g, " "))
+      .join(" "),
+    missingNarration
+  )
+})
+
+test("부분 자막을 다시 만들어도 장면별 ID가 순번 변경의 영향을 받지 않는다", () => {
+  const scenes = sampleProject().reportScenes
+    .filter((scene) => scene.visual === "source")
+    .map((scene, index) => ({ ...scene, id: `report-scene-${index + 1}` }))
+  const full = reportSubtitles(scenes)
+  const partial = reportSubtitles(scenes.slice(1))
+  assert.ok(partial.length > 0)
+  assert.deepEqual(
+    partial.map((cue) => cue.id),
+    full.filter((cue) => cue.sceneId === scenes[1]!.id).map((cue) => cue.id)
+  )
+})
+
+test("저장된 중복 자막 ID를 복구해도 문구·시간·합치기 취소는 보존된다", () => {
+  const shared = {
+    id: "report-caption-5-1-1-1",
+    sceneId: "scene-a",
+    text: "첫 자막",
+    start: 0,
+    end: 1,
+    emphasis: [] as string[],
+    emphasisColor: "yellow" as const,
+  }
+  const input = [
+    shared,
+    {
+      ...shared,
+      sceneId: "scene-b",
+      text: "합친 자막",
+      start: 1,
+      end: 3,
+      edited: true,
+      mergedFrom: [
+        { ...shared, sceneId: "scene-b", start: 1, end: 2 },
+        { ...shared, id: "second-half", sceneId: "scene-b", start: 2, end: 3 },
+      ],
+    },
+    { ...shared, id: `${shared.id}--scene-b`, sceneId: "scene-c", start: 3, end: 4 },
+  ]
+  const result = ensureUniqueSubtitleCueIds(input)
+  assert.equal(new Set(result.map((cue) => cue.id)).size, result.length)
+  assert.deepEqual(ensureUniqueSubtitleCueIds(result), result)
+  assert.deepEqual(
+    result.map(({ text, start, end }) => ({ text, start, end })),
+    input.map(({ text, start, end }) => ({ text, start, end }))
+  )
+  const edited = updateEditedSubtitleCue(
+    result,
+    result[1]!.id,
+    "수정한 자막",
+    defaultNewsClipSettings.bodySubtitleText
+  )
+  assert.equal(edited[0]!.text, shared.text)
+  assert.equal(edited[1]!.text, "수정한 자막")
+  const split = undoSubtitleCueMerge(result, result[1]!.id)
+  assert.equal(new Set(split.map((cue) => cue.id)).size, split.length)
+  assert.deepEqual(
+    split.slice(1, 3).map((cue) => [cue.start, cue.end]),
+    [[1, 2], [2, 3]]
+  )
+
+  const base = sampleProject()
+  const prepared = prepareRenderProject(
+    { ...base, subtitles: input, subtitleTimingsLocked: true },
+    defaultNewsClipSettings,
+    { lockTimeline: true }
+  )
+  assert.equal(prepared.reason, "")
+  assert.equal(
+    new Set(prepared.project.subtitles.map((cue) => cue.id)).size,
+    input.length
+  )
 })
 
 test("렌더 계약은 quote 구간과 teaser 나레이션을 요구한다", () => {

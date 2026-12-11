@@ -1,6 +1,9 @@
 import { collapseBuildup2HighlightCuts } from "./buildup.ts"
 import { angleHasLockedRange } from "./angles.ts"
-import { applyBuildupBodyCuts } from "./body-cuts.ts"
+import {
+  applyBuildupBodyCuts,
+  pruneOrphanBuildupBodyCuts,
+} from "./body-cuts.ts"
 import { normalizeSourcePlaybackRate } from "./playback.ts"
 import {
   activeReportScenes,
@@ -32,6 +35,7 @@ import {
 } from "./report.ts"
 import {
   automaticSubtitleCueCharacterLimit,
+  ensureUniqueSubtitleCueIds,
   layoutTimedSubtitleCues,
   normalizeSubtitleCues,
   subtitleLineCharacterLimit,
@@ -266,6 +270,33 @@ export function prepareRenderProject(
           }
     })
   }
+  const quoteSceneIds = new Set(
+    [
+      ...quoteCutScenes(project.reportScenes),
+      ...quoteCutScenes(reportScenes),
+    ].map((scene) => scene.id)
+  )
+  const retainedBodySubtitleRanges =
+    project.productionMode === "buildup2"
+      ? project.subtitles.flatMap((cue) => {
+          if (!cue.sceneId || !quoteSceneIds.has(cue.sceneId)) return []
+          if (
+            !Number.isFinite(cue.sourceStart) ||
+            !Number.isFinite(cue.sourceEnd)
+          ) {
+            return []
+          }
+          return [{ start: cue.sourceStart!, end: cue.sourceEnd! }]
+        })
+      : []
+  const prunedBody = pruneOrphanBuildupBodyCuts(
+    reportScenes,
+    keepRanges,
+    retainedBodySubtitleRanges
+  )
+  reportScenes = prunedBody.scenes
+  keepRanges = prunedBody.keepRanges
+
   const quoteEdgesChanged = reportScenes.some((scene) => {
     if (reportSceneAudioMode(scene) !== "original") return false
     const saved = project.reportScenes.find((item) => item.id === scene.id)
@@ -275,6 +306,7 @@ export function prepareRenderProject(
         Math.abs(saved.sourceEnd - scene.sourceEnd) >= 0.01)
     )
   })
+  const bodyTimelineChanged = quoteEdgesChanged || prunedBody.changed
 
   const { cta } = splitEndCtaFromScript(project.reportScript)
   const existingCta = reportScenes.find((scene) => isEndCtaScene(scene))
@@ -381,20 +413,68 @@ export function prepareRenderProject(
       : generatedSubtitleParts.body),
     ...generatedSubtitleParts.outro,
   ].sort((left, right) => left.start - right.start || left.end - right.end)
+  // 보도형은 검수 대본의 모든 장면에 자막이 하나 이상 있어야 한다.
+  // 기존 자막이 하나라도 있다는 이유로 전체를 그대로 재사용하면,
+  // 나중에 추가된 마지막 장면의 음성은 나오지만 자막은 통째로 빠진다.
+  const subtitleTextKey = (value: string) =>
+    value
+      .normalize("NFKC")
+      .toLocaleLowerCase("ko-KR")
+      .replace(/[^0-9a-z가-힣]/g, "")
+  const staleReportSubtitleSceneIds = new Set(
+    project.productionMode === "report" && project.subtitles.length > 0
+      ? enabledScenes
+          .filter(
+            (scene) => {
+              if (!scene.narration.trim()) return false
+              const savedCues = project.subtitles
+                .filter((cue) => cue.sceneId === scene.id)
+              // 직접 수정·합친 문구는 표시 정본이다. 대본과 다르다는 이유로
+              // 자동 자막을 재생성하면 저장한 편집과 합치기 경계가 사라진다.
+              if (savedCues.some((cue) => cue.edited)) return false
+              const savedText = savedCues
+                .map((cue) => cue.text)
+                .join(" ")
+              return (
+                subtitleTextKey(savedText) !== subtitleTextKey(scene.narration)
+              )
+            }
+          )
+          .map((scene) => scene.id)
+      : []
+  )
+  const existingSubtitles = staleReportSubtitleSceneIds.size
+    ? [
+        ...project.subtitles.filter(
+          (cue) =>
+            !cue.sceneId || !staleReportSubtitleSceneIds.has(cue.sceneId)
+        ),
+        ...mergeEditedSubtitleText(
+          generatedSubtitles.filter(
+            (cue) =>
+              cue.sceneId && staleReportSubtitleSceneIds.has(cue.sceneId)
+          ),
+          project.subtitles.filter(
+            (cue) =>
+              cue.sceneId && staleReportSubtitleSceneIds.has(cue.sceneId)
+          )
+        ),
+      ].sort((left, right) => left.start - right.start || left.end - right.end)
+    : project.subtitles
   const subtitles =
-    options.lockTimeline && project.subtitles.length > 0 && !quoteEdgesChanged
-      ? project.subtitles.map((cue) => ({
+    options.lockTimeline && existingSubtitles.length > 0 && !bodyTimelineChanged
+      ? existingSubtitles.map((cue) => ({
           ...cue,
           emphasis: [...cue.emphasis],
           ...(cue.originalEmphasis
             ? { originalEmphasis: [...cue.originalEmphasis] }
             : {}),
         }))
-      : quoteEdgesChanged
+      : bodyTimelineChanged
         ? mergeEditedSubtitleText(generatedSubtitles, project.subtitles)
         : options.rebuildSubtitles || project.subtitles.length === 0
           ? generatedSubtitles
-          : normalizeSubtitleCues(project.subtitles, settings.bodySubtitleText)
+          : normalizeSubtitleCues(existingSubtitles, settings.bodySubtitleText)
   const outputBodyDuration = estimateReportScenesDuration(
     enabledScenes,
     settings.titleVoiceRate,
@@ -409,8 +489,8 @@ export function prepareRenderProject(
       reportScript: normalizedReportScript,
       reportScenes,
       keepRanges,
-      subtitles,
-      subtitleTimingsLocked: quoteEdgesChanged
+      subtitles: ensureUniqueSubtitleCueIds(subtitles),
+      subtitleTimingsLocked: bodyTimelineChanged
         ? false
         : project.subtitleTimingsLocked,
       outputDurationSeconds:
